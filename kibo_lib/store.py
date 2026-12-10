@@ -130,6 +130,17 @@ def parse_element_list(raw: str, default: tuple[str, ...] = ALL_ELEMENTS) -> lis
     return result or list(default)
 
 
+_ELEMENT_CHAR_MAP = str.maketrans({"風": "风", "氷": "冰", "闇": "暗", "無": "无"})
+
+
+def element_key(raw: object) -> str:
+    """把 "火属性"/"火"/"風属性" 统一成内部键 "火"、"风"。"""
+    text = str(raw or "").strip()
+    if text.endswith("属性"):
+        text = text[: -len("属性")]
+    return text.translate(_ELEMENT_CHAR_MAP)
+
+
 def normalize_kibo_no(raw: str) -> str:
     m = _NO_RE.search(str(raw or ""))
     if not m:
@@ -236,6 +247,11 @@ class KiboEntry:
     missing_in_box: bool = False
     raw_task_text: str = ""
     updated_at: str = ""
+    unlocked: bool = True              # False = 图鉴里仍是黑色剪影（未捕捉）
+    elements: str = ""                 # 内置图鉴里的完整元素串，如 "暗、火"
+    catalog_known: bool = False        # 编号是否存在于内置图鉴
+    star_reward_remaining: int = -1    # 星结奖励还可领取次数；-1 = 未知
+    star_reward_text: str = ""         # 星结奖励条 OCR 原文，排障用
 
     @classmethod
     def from_dict(cls, data: dict) -> KiboEntry:
@@ -250,6 +266,11 @@ class KiboEntry:
             missing_in_box=bool(data.get("missing_in_box", False)),
             raw_task_text=str(data.get("raw_task_text", "")),
             updated_at=str(data.get("updated_at", "")),
+            unlocked=bool(data.get("unlocked", True)),
+            elements=str(data.get("elements", "") or ""),
+            catalog_known=bool(data.get("catalog_known", False)),
+            star_reward_remaining=int(data.get("star_reward_remaining", -1) if data.get("star_reward_remaining") is not None else -1),
+            star_reward_text=str(data.get("star_reward_text", "") or ""),
         )
 
 
@@ -278,6 +299,46 @@ class KiboFarmStore:
                         entry.no = str(key)
                     self.entries[entry.no] = entry
 
+    def repair_numbers(self, catalog) -> list[tuple[str, str]]:
+        """把编号 OCR 误读写进台账的条目按图鉴名称反查改回正确编号，返回 [(旧编号, 新编号)]。"""
+        fixed: list[tuple[str, str]] = []
+        if catalog is None or not getattr(catalog, "available", False):
+            return fixed
+        for old_no in list(self.entries):
+            entry = self.entries[old_no]
+            if catalog.get(old_no) is not None:
+                continue
+            hits = catalog.find_by_ocr(entry.name)
+            if not hits or hits[0][1] < 0.9:
+                continue
+            info = hits[0][0]
+            if info.no == old_no:
+                continue
+            existing = self.entries.get(info.no)
+            if existing is not None:
+                # 同一只奇波被误记成两个编号：保留编号正确的条目，把更晚的进度与缺的字段并过去
+                if (entry.updated_at or "") > (existing.updated_at or ""):
+                    existing.skill_current = entry.skill_current
+                    existing.skill_target = entry.skill_target
+                    existing.skill_done = entry.skill_done
+                    existing.updated_at = entry.updated_at
+                if existing.star_reward_remaining < 0 <= entry.star_reward_remaining:
+                    existing.star_reward_remaining = entry.star_reward_remaining
+                    existing.star_reward_text = entry.star_reward_text
+                if not existing.elements and entry.elements:
+                    existing.elements = entry.elements
+                if not entry.unlocked:
+                    existing.unlocked = False
+                del self.entries[old_no]
+                fixed.append((old_no, info.no))
+                continue
+            entry.no = info.no
+            entry.catalog_known = True
+            self.entries[info.no] = entry
+            del self.entries[old_no]
+            fixed.append((old_no, info.no))
+        return fixed
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         ordered = {
@@ -304,9 +365,35 @@ class KiboFarmStore:
         skill_done: bool,
         raw_task_text: str = "",
         preserve_farmed: bool = True,
+        unlocked: bool = True,
+        elements: str = "",
+        catalog_known: bool = False,
+        star_reward_remaining: int = -1,
+        star_reward_text: str = "",
     ) -> KiboEntry:
         norm_no = normalize_kibo_no(no) or no.strip()
         existing = self.entries.get(norm_no)
+
+        # 剪影（未解锁）不能抹掉已经确认的已解锁记录：同一编号先扫到剪影、之后又解锁属正常流程
+        if not unlocked and existing is not None and existing.unlocked:
+            if elements and not existing.elements:
+                existing.elements = elements
+            if catalog_known:
+                existing.catalog_known = True
+            return existing
+
+        if not unlocked:
+            entry = KiboEntry(
+                no=norm_no,
+                name=(name or (existing.name if existing else "")).strip(),
+                element=(normalize_element(element) if element else (existing.element if existing else "")),
+                elements=elements or (existing.elements if existing else ""),
+                catalog_known=catalog_known or bool(existing and existing.catalog_known),
+                unlocked=False,
+                updated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            self.entries[norm_no] = entry
+            return entry
         # 图鉴实时进度为真值来源：明确读到未完成 (N/M, N < M) 时自动清除旧的 farmed 假阳性标记
         if skill_done:
             farmed = True
@@ -325,9 +412,115 @@ class KiboFarmStore:
             missing_in_box=False,
             raw_task_text=raw_task_text.strip(),
             updated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            unlocked=True,
+            elements=elements or (existing.elements if existing else ""),
+            catalog_known=catalog_known or bool(existing and existing.catalog_known),
+            star_reward_remaining=(
+                star_reward_remaining if star_reward_remaining >= 0
+                else (existing.star_reward_remaining if existing else -1)
+            ),
+            star_reward_text=(
+                star_reward_text if star_reward_remaining >= 0
+                else (existing.star_reward_text if existing else "")
+            ),
         )
         self.entries[norm_no] = entry
         return entry
+
+    def upsert_locked(
+        self,
+        no: str,
+        element: str = "",
+        name: str = "",
+        elements: str = "",
+        catalog_known: bool = False,
+    ) -> KiboEntry:
+        """记录图鉴里的未解锁剪影：不进待刷清单，也不会覆盖已解锁记录。"""
+        return self.upsert_scan(
+            no=no,
+            name=name,
+            element=element,
+            skill_current=0,
+            skill_target=0,
+            skill_done=False,
+            unlocked=False,
+            elements=elements,
+            catalog_known=catalog_known,
+        )
+
+    def summary(self, catalog=None, *, max_target: int = 25, elements: list[str] | None = None) -> dict:
+        """台账概览：已解锁/剪影数量、待刷数量、星结奖励剩余次数、图鉴未命中的编号。"""
+        unlocked = locked = star_total = star_known = 0
+        unknown: list[str] = []
+        catalog_ok = bool(catalog is not None and getattr(catalog, "available", False))
+        for entry in self.entries.values():
+            if entry.unlocked:
+                unlocked += 1
+                if entry.star_reward_remaining >= 0:
+                    star_known += 1
+                    star_total += max(0, entry.star_reward_remaining)
+            else:
+                locked += 1
+            if catalog_ok and not entry.catalog_known:
+                unknown.append(entry.no)
+        pending = self.get_pending(max_target=max_target, elements=elements)
+        return {
+            "total": len(self.entries),
+            "unlocked": unlocked,
+            "locked": locked,
+            "pending": len(pending),
+            "star_reward_total": star_total,
+            "star_reward_known": star_known,
+            "catalog_unknown": sorted(unknown, key=kibo_no_sort_key),
+        }
+
+    def locked_report(self, catalog, elements: list[str] | None = None) -> dict:
+        """对照内置图鉴列出"还没解锁"的奇波。
+
+        返回 dict：
+            available: 内置图鉴是否可用
+            confirmed: 图鉴里存在、台账已扫到剪影（确定未捕捉）
+            unknown:   图鉴里存在、台账完全没有记录（本次没扫到，可能只是没扫该属性/漏卡）
+            pending:   图鉴里存在、已解锁但生态任务仍未完成
+            total:     图鉴条目数（按元素过滤后）
+            unlocked:  其中已解锁的数量
+        """
+        empty = {"available": False, "confirmed": [], "unknown": [], "pending": [], "total": 0, "unlocked": 0}
+        if catalog is None or not getattr(catalog, "available", False):
+            return empty
+
+        allowed = {element_key(e) for e in elements} if elements else None
+
+        def in_scope(info) -> bool:
+            if allowed is None:
+                return True
+            return any(element_key(item) in allowed for item in info.elements)
+
+        confirmed, unknown, pending = [], [], []
+        unlocked_count = 0
+        total = 0
+        for info in catalog.items:
+            if not in_scope(info):
+                continue
+            total += 1
+            entry = self.entries.get(info.no)
+            if entry is None:
+                unknown.append(info)
+                continue
+            if not entry.unlocked:
+                confirmed.append(info)
+                continue
+            unlocked_count += 1
+            if not entry.skill_done and not entry.farmed:
+                pending.append(info)
+        return {
+            "available": True,
+            "confirmed": confirmed,
+            "unknown": unknown,
+            "pending": pending,
+            "total": total,
+            "unlocked": unlocked_count,
+        }
 
     def mark_farmed(self, nos: list[str]) -> None:
         now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -361,6 +554,8 @@ class KiboFarmStore:
         pending: list[KiboEntry] = []
         for entry in self.entries.values():
             if not entry.name:
+                continue
+            if not entry.unlocked:
                 continue
             if entry.skill_done or entry.farmed:
                 continue

@@ -5,3 +5,6 @@ dist/
 .venv/
 *.json.tmp
 kibo_farm_state.json
+# 游戏资源与实机截图不入库：原始 pet.json 需自备，测试 fixture 缺省时自动 skip
+data/raw/
+tests/fixtures/

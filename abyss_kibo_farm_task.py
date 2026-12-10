@@ -24,6 +24,7 @@ try:
         normalize_kibo_name,
         parse_element_list,
     )
+    from .kibo_lib.catalog import KiboCatalog
 except ImportError:
     from kibo_lib.human import (
         TaskWatchdog,
@@ -42,6 +43,7 @@ except ImportError:
         normalize_kibo_name,
         parse_element_list,
     )
+    from kibo_lib.catalog import KiboCatalog
 
 from src.combat.team_manager import TeamManager
 from src.core.base_game_task import BaseGameTask
@@ -52,6 +54,10 @@ from src.image.combat_hud import _has_enemy_bar, skill_ready
 
 class AbyssKiboFarmTask(BaseGameTask):
     """深渊（恒渊回影 / 天道の余座）刷奇波技能（国/日服通用，单队/双队深渊自适应，带拟人偏移与异常熔断）。"""
+
+    # 深渊战斗页/编队页都不在 ok-ap 的 Page 拓扑里：框架启动前的 ensure_main(esc=True) 会从深渊连按返回，
+    # 一路推到 page_menu → page_main（大世界），任务随即找不到战斗界面。与图鉴扫描任务一致关掉该行为。
+    ensure_main_on_start = False
 
     # 右侧 1 队 3 个奇波槽 X 坐标（单队与双队水平对齐一致）
     _SLOT_XS = (0.668, 0.761, 0.854)
@@ -76,6 +82,7 @@ class AbyssKiboFarmTask(BaseGameTask):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.catalog = KiboCatalog.load()
         self.name = "深渊刷奇波技能"
         self.icon = Icons.Task
         self.description = (
@@ -87,6 +94,7 @@ class AbyssKiboFarmTask(BaseGameTask):
             "启用图鉴清单自动换队": True,
             "图鉴任务目标上限(次)": 25,
             "自动换队筛选属性(留空全部)": "",
+            "使用内置图鉴辅助匹配": True,
             "目标轮数": 25,
             "释放槽位": "1,2,3",
             "奇波技能键": "q",
@@ -106,6 +114,7 @@ class AbyssKiboFarmTask(BaseGameTask):
             "启用图鉴清单自动换队": "开启后按 user_data/kibo_farm_state.json 待刷名单自动换队连刷；请先运行「图鉴扫描待刷奇波」。",
             "图鉴任务目标上限(次)": "只挑选图鉴生态任务目标 <= 此值的未完成奇波（0/3 和 0/25 填 25；想刷 50 档填 50）。",
             "自动换队筛选属性(留空全部)": "可选填如「火属性,风属性」只刷指定属性；留空则按清单刷全部待刷属性。",
+            "使用内置图鉴辅助匹配": "换队选奇波时用内置图鉴把 OCR 候选收窄到同属性条目，降低生僻字漏识别；内置图鉴缺失时自动忽略。",
             "目标轮数": "每批 3 只奇波在深渊里循环放技能的轮数（试跑可先改 2，正式刷改 25）。",
             "释放槽位": "单组模式下要放奇波技能的槽位（自动换队模式下按实际装入的奇波数量自动决定）。",
             "奇波技能键": "游戏内释放奇波主动技能的快捷键，默认 q（视觉判定固定读奇波技能槽）。",
@@ -1071,6 +1080,7 @@ class AbyssKiboFarmTask(BaseGameTask):
         store: KiboFarmStore,
         watchdog: TaskWatchdog,
     ) -> KiboEntry | None:
+        catalog_assist = bool(getattr(self, "_cfg_catalog_assist", True))
         remaining_by_no: dict[str, KiboEntry] = {
             e.no: e for e in candidates if e.no not in used_nos
         }
@@ -1130,8 +1140,20 @@ class AbyssKiboFarmTask(BaseGameTask):
                         if not text:
                             continue
                         is_wide_merged = (box.width / w) >= 0.088
+                        # 内置图鉴辅助：先用名字把候选收窄到同属性条目；粘连宽框不收窄，避免漏掉框内另一只
+                        narrowed: set[str] | None = None
+                        if catalog_assist and self.catalog.available and not is_wide_merged:
+                            guesses = [
+                                info.no
+                                for info, guess_score in self.catalog.find_by_ocr(text, element, 3)
+                                if guess_score >= 0.66
+                            ]
+                            if guesses:
+                                narrowed = set(guesses)
                         for entry in remaining_by_no.values():
                             if entry.no in failed_nos_this_pass:
+                                continue
+                            if narrowed is not None and entry.no not in narrowed:
                                 continue
                             score, center_ratio = match_name_in_box(text, entry.name, allow_merged=is_wide_merged)
                             if score >= 0.78:
@@ -1555,6 +1577,7 @@ class AbyssKiboFarmTask(BaseGameTask):
 
     # ── 主入口 ───────────────────────────────────────────
     def run(self):
+        self._cfg_catalog_assist = bool(self.config.get("使用内置图鉴辅助匹配", True))
         auto_swap = bool(self.config.get("启用图鉴清单自动换队", True))
         max_target = max(1, int(self.config.get("图鉴任务目标上限(次)", self.config.get("清单最大目标上限(次)", 25))))
         raw_elems = str(self.config.get("自动换队筛选属性(留空全部)", "")).strip()
@@ -1616,11 +1639,21 @@ class AbyssKiboFarmTask(BaseGameTask):
 
             # ── 模式 2：图鉴清单全自动换队连刷模式 ──
             store = KiboFarmStore()
+            summary = store.summary(self.catalog, max_target=max_target, elements=filter_elements)
             pending = store.get_pending(max_target=max_target, elements=filter_elements)
+            if summary["locked"]:
+                self.log_info(f"台账中未解锁剪影 {summary['locked']} 只，已跳过（不参与换队）")
+            if summary["star_reward_known"]:
+                self.log_info(
+                    f"星结奖励剩余可领 {summary['star_reward_total']} 次"
+                    f"（已识别 {summary['star_reward_known']} 只，未知/不适用 "
+                    f"{max(0, summary['unlocked'] - summary['star_reward_known'])} 只）"
+                )
             if not pending:
                 self.log_info(
                     f"[终止] 本地清单中没有符合条件（目标 <= {max_target} 次）的待刷奇波。"
                     f"请先打开图鉴运行「图鉴扫描待刷奇波」！（清单文件: {store.path}）"
+                    f"若刚解锁了新奇波，请重扫图鉴刷新档案。"
                 )
                 self.info_set("当前状态", "待刷清单为空")
                 beep_notify(beep_enabled, alert=True)
@@ -1628,7 +1661,8 @@ class AbyssKiboFarmTask(BaseGameTask):
 
             self.log_info(
                 f"启动全自动换队连刷（国/日服通用）：待刷 {len(pending)} 只，每批 {target_rounds} 轮，"
-                f"属性过滤={filter_elements or '全部'}，熔断超时={stall_timeout:.0f}s"
+                f"属性过滤={filter_elements or '全部'}，内置图鉴辅助={getattr(self, '_cfg_catalog_assist', True)}，"
+                f"熔断超时={stall_timeout:.0f}s"
             )
 
             if not self._is_formation_page(self.next_frame()):

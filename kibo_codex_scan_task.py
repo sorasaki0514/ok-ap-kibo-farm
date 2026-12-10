@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import re
+import time
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -19,9 +21,13 @@ try:
         ALL_ELEMENTS,
         KiboFarmStore,
         element_matches_text,
+        normalize_kibo_name,
         normalize_kibo_no,
         parse_element_list,
     )
+    from .kibo_lib.catalog import KiboCatalog
+    from .kibo_lib.strip import StripCard, detect_strip_cards, detect_unlocked_centers
+    from .kibo_lib.codex_page import CODEX_WINDOWS, matches_detail, matches_overview
 except ImportError:
     from kibo_lib.human import (
         TaskWatchdog,
@@ -34,9 +40,13 @@ except ImportError:
         ALL_ELEMENTS,
         KiboFarmStore,
         element_matches_text,
+        normalize_kibo_name,
         normalize_kibo_no,
         parse_element_list,
     )
+    from kibo_lib.catalog import KiboCatalog
+    from kibo_lib.strip import StripCard, detect_strip_cards, detect_unlocked_centers
+    from kibo_lib.codex_page import CODEX_WINDOWS, matches_detail, matches_overview
 
 from src.core.base_game_task import BaseGameTask
 from src.icons import Icons
@@ -46,6 +56,11 @@ from src.interaction.mouse import active_and_send_mouse_delta, click_down, click
 
 class KiboCodexScanTask(BaseGameTask):
     """扫描星临图志 / キボ図鑑（中/日服通用），记录奇波主动技能任务进度并生成待刷清单。"""
+
+    # 本任务要求用户先把画面停在图鉴页，因此不能走框架启动时的 ensure_main(esc=True)：
+    # 图鉴页不在 ok-ap 的 Page 拓扑里，框架会按 ESC 把图鉴一层层退回主界面（实测两次 ESC），
+    # 导致 run() 开头完全看不到图鉴页。ok-ap 自带的截图/调试任务也是这样处理的。
+    ensure_main_on_start = False
 
     # 总览页 3x7 网格中心坐标（用于从总览页自动点进第一只已解锁奇波）
     _GRID_COLS = (0.118, 0.244, 0.371, 0.498, 0.625, 0.751, 0.878)
@@ -62,8 +77,16 @@ class KiboCodexScanTask(BaseGameTask):
     _CN_SKILL_NAME_RE = re.compile(r"(?:累计)?释放(.+?)主动(?:战斗)?技能")
     _SKILL_KEYWORD_RE = re.compile(r"アクティ|スキル|発動|主动|战斗技能|释放", re.IGNORECASE)
 
+    # 详情页右下「星结成功可获取 … 还可获取 N 次数奖励」横条（实测金色带 y≈0.700–0.734，红框上下边 0.674/0.751）
+    _STAR_REWARD_REGION = (0.655, 0.672, 0.995, 0.755)
+    _STAR_REWARD_CN_RE = re.compile(r"还可(?:获取|获得|領取|领取)\s*(\d+)\s*次")
+    _STAR_REWARD_JP_RE = re.compile(r"(?:あと|残り)\s*(\d+)\s*回")
+    _STAR_REWARD_EMPTY_RE = re.compile(r"领取完成|已(?:全部)?(?:领取|领完|用完)|全部领取|上限|完了|使い切|受け取り済み")
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.catalog = KiboCatalog.load()
+        self._unknown_nos: set[str] = set()
         self.name = "图鉴扫描待刷奇波"
         self.icon = Icons.Task
         self.description = (
@@ -78,6 +101,9 @@ class KiboCodexScanTask(BaseGameTask):
             "横栏拖动距离(比例)": 0.26,
             "无进展超时熔断(秒)": 45,
             "重置旧的已刷标记": False,
+            "记录未解锁奇波": True,
+            "读取星结奖励剩余次数": True,
+            "使用内置图鉴辅助匹配": True,
             "完成后提示音": True,
         })
         self.config_description.update({
@@ -87,6 +113,9 @@ class KiboCodexScanTask(BaseGameTask):
             "横栏拖动距离(比例)": "底部横栏单次向左拖动幅度（0.26 约移动 3 张卡，留足重叠防止漏点）。",
             "无进展超时熔断(秒)": "若遇到异常弹窗/卡死导致超过此时长没有任何新进展，自动停机释放鼠标。",
             "重置旧的已刷标记": "开启时会清空本地所有旧的已刷记录；即使关闭，图鉴若明确扫到某只仍未完成（如 0/3、24/25）也会自动纠正为待刷。",
+            "记录未解锁奇波": "把图鉴里仍是黑色剪影的未捕捉奇波也记入档案（不会进入待刷清单，也不会被换队选中）。",
+            "读取星结奖励剩余次数": "读取详情页「星结成功可获取 … 还可获取 N 次数奖励」的剩余次数（每只奇波多一次小区域 OCR）。",
+            "使用内置图鉴辅助匹配": "换队选奇波时用内置图鉴把 OCR 候选收窄到同属性条目，降低生僻字漏识别。",
             "完成后提示音": "扫描完成或异常熔断时播放提示音。",
         })
 
@@ -99,23 +128,54 @@ class KiboCodexScanTask(BaseGameTask):
             :3,
         ]
 
-    def _is_detail_page(self, frame) -> bool:
+    def _ocr_window(self, frame, key: str):
+        x1, y1, x2, y2 = CODEX_WINDOWS[key]
+        return self.ocr(x1, y1, x2, y2, frame=frame, threshold=0.30)
+
+    def _codex_window_texts(self, frame) -> dict[str, list[str]]:
+        return {key: [b.name for b in self._ocr_window(frame, key) if b.name] for key in CODEX_WINDOWS}
+
+    def _read_codex_page(self, frame) -> tuple[str, str]:
+        """一次 OCR 判定当前页面，返回 ("detail" | "overview" | "", 命中标记)。"""
         if frame is None:
-            return False
-        top_boxes = self.ocr(0.35, 0.04, 0.65, 0.12, frame=frame, threshold=0.30)
-        if any(b.name and any(k in b.name for k in ("情報", "生息地", "信息", "栖息地", "详情")) for b in top_boxes):
-            return True
-        right_boxes = self.ocr(0.68, 0.35, 0.80, 0.42, frame=frame, threshold=0.30)
-        return any(b.name and ("生態" in b.name or "生态" in b.name) for b in right_boxes)
+            return "", ""
+        texts = self._codex_window_texts(frame)
+        ok, marker = matches_detail(texts)
+        if ok:
+            return "detail", marker
+        ok, marker = matches_overview(texts)
+        return ("overview", marker) if ok else ("", "")
+
+    def _is_detail_page(self, frame) -> bool:
+        return self._read_codex_page(frame)[0] == "detail"
 
     def _is_overview_page(self, frame) -> bool:
-        if frame is None:
-            return False
-        top_boxes = self.ocr(0.03, 0.03, 0.18, 0.10, frame=frame, threshold=0.30)
-        if any(b.name and ("キボ図鑑" in b.name or "星临图志" in b.name or "图志" in b.name) for b in top_boxes):
-            return not self._is_detail_page(frame)
-        boxes = self.ocr(0.08, 0.89, 0.28, 0.96, frame=frame, threshold=0.30)
-        return any(b.name and any(k in b.name for k in ("ボーナス", "加成", "奖励")) for b in boxes)
+        return self._read_codex_page(frame)[0] == "overview"
+
+    def _wait_codex_page(self, timeout: float = 6.0) -> bool:
+        """等待图鉴页就绪：OCR 冷启动和切页面都有延迟，只判一帧容易把"已打开但还没稳定"当成没打开。"""
+        deadline = time.time() + max(1.0, timeout)
+        last = None
+        while True:
+            frame = self.next_frame()
+            if frame is not None:
+                last = frame
+                page, marker = self._read_codex_page(frame)
+                if page:
+                    self.log_info(f"检测到图鉴页：{page}（判据 {marker}）")
+                    return True
+            if time.time() >= deadline:
+                break
+            self.sleep(0.4)
+        if last is not None:
+            self._log_codex_page_diagnosis(last)
+        return False
+
+    def _log_codex_page_diagnosis(self, frame) -> None:
+        """识别失败时把各判据窗口实际读到的文字打出来，用于区分"停错页面"和"OCR 认不出"。"""
+        texts = self._codex_window_texts(frame)
+        parts = [f"{key}={'/'.join(values)[:60] or '（空）'}" for key, values in texts.items()]
+        self.log_info("[诊断] 未识别为图鉴页，判据窗口 OCR： " + "｜".join(parts))
 
     def _is_filter_modal_open(self, frame) -> bool:
         if frame is None:
@@ -134,15 +194,6 @@ class KiboCodexScanTask(BaseGameTask):
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         cyan = cv2.inRange(hsv, (80, 70, 120), (118, 255, 255))
         return float(np.count_nonzero(cyan)) / cyan.size >= 0.08
-
-    def _has_colored_card_body(self, frame, cx: float, y1: float = 0.855, y2: float = 0.935, hw: float = 0.024) -> bool:
-        """检测奇波卡片中下部是否具有彩色奇波/棕色木底座（未解锁黑色剪影饱和度极低 <=0.13）。"""
-        patch = self._crop_rel(frame, cx - hw, y1, cx + hw, y2)
-        if patch.size == 0:
-            return False
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        colored = (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 55)
-        return float(np.mean(colored)) >= 0.20
 
     def _is_strip_right_empty(self, frame) -> bool:
         """检测底部横栏右侧可视区 (0.785..0.828) 是否已露出模糊空背景（有卡片 Canny 边缘 ~0.18，空背景 ~0.00）。"""
@@ -276,6 +327,15 @@ class KiboCodexScanTask(BaseGameTask):
         name = self._clean_kibo_name(m.group(3))
         return no, name, merged
 
+    def _calibrate_no(self, no: str, name: str) -> tuple[str, bool]:
+        """左上角编号 OCR 偶发误读（如 NO.83 认成 NO.0），用内置图鉴按名称反查纠正。"""
+        if not no or not name or not self.catalog.available or self.catalog.get(no) is not None:
+            return no, False
+        hits = self.catalog.find_by_ocr(name)
+        if not hits or hits[0][1] < 0.9:
+            return no, False
+        return hits[0][0].no, True
+
     def _card_right_is_golden(self, frame, y1: float, y2: float) -> bool:
         """检测生态记录任务卡片右半区是否为全满暖黄色（已完成状态）。"""
         patch = self._crop_rel(frame, 0.855, y1 + 0.014, 0.918, y2 - 0.014)
@@ -329,40 +389,105 @@ class KiboCodexScanTask(BaseGameTask):
 
         return False, 0, 0, False, "", ""
 
-    # ── 详情页底部横栏物理找卡与零惯性拖动 ───────────────
-    def _detect_unlocked_card_centers(self, frame) -> list[float]:
-        """通过右上角青蓝徽章连通域定位所有完整已解锁卡片中心 X，不依赖 OCR 彻底避免漏卡。"""
-        h, w = frame.shape[:2]
-        band = self._crop_rel(frame, 0.18, 0.812, 0.855, 0.858)
-        if band.size == 0:
-            return []
-        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
-        cyan = cv2.inRange(hsv, (80, 70, 120), (118, 255, 255))
-        cyan = cv2.morphologyEx(cyan, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        num, _, stats, centroids = cv2.connectedComponentsWithStats(cyan)
-        min_area = max(25, int(60 * (w / 1024.0) * (h / 576.0)))
-        centers: list[float] = []
-        for i in range(1, num):
-            if stats[i][4] < min_area:
-                continue
-            bx = (centroids[i][0] + 0.18 * w) / w
-            cx = bx - 0.027
-            if 0.195 <= cx <= 0.828 and self._has_colored_card_body(frame, cx):
-                centers.append(cx)
-        centers.sort()
-        deduped: list[float] = []
-        for cx in centers:
-            if not deduped or cx - deduped[-1] >= 0.045:
-                deduped.append(cx)
-        return deduped
+    def _read_star_reward(self, frame) -> tuple[int, str]:
+        """读取星结奖励剩余可领次数：返回 (remaining, raw)；-1 表示本次没读到，0 表示已领完。"""
+        x1, y1, x2, y2 = self._STAR_REWARD_REGION
+        boxes = self.ocr(x1, y1, x2, y2, frame=frame, threshold=0.22)
+        if not boxes:
+            return -1, ""
+        raw = " ".join(
+            (b.name or "").strip()
+            for b in sorted(boxes, key=lambda b: (b.y, b.x))
+            if (b.name or "").strip()
+        )
+        if not raw:
+            return -1, ""
+        matched = self._STAR_REWARD_CN_RE.search(raw) or self._STAR_REWARD_JP_RE.search(raw)
+        if matched:
+            return int(matched.group(1)), raw
+        if self._STAR_REWARD_EMPTY_RE.search(raw):
+            return 0, raw
+        return -1, raw
 
+    # ── 详情页底部横栏物理找卡与零惯性拖动 ───────────────
     def _card_body_hash(self, frame, cx: float):
         crop = self._crop_rel(frame, cx - 0.030, 0.848, cx + 0.030, 0.942)
         return perceptual_hash(crop)
 
-    def _read_strip_slots(self, frame) -> list[tuple[float, str, object]]:
-        card_cxs = self._detect_unlocked_card_centers(frame)
-        if not card_cxs:
+    @staticmethod
+    def _report_line(info) -> str:
+        """清单行：编号 名字（属性）｜捕捉地图：… —— 直接回答"还差哪只、去哪捉"。"""
+        return f"{info.no} {info.name}（{info.elements_text}）｜捕捉地图：{info.maps_text or '未标注捕获点'}"
+
+    def _write_locked_report(self, store: KiboFarmStore, elements: list[str]) -> dict:
+        """对照内置图鉴输出"还有哪些奇波没解锁"：写文件 + 日志摘要。"""
+        report = store.locked_report(self.catalog, elements=elements)
+        if not report["available"]:
+            return report
+        confirmed, unknown, pending = report["confirmed"], report["unknown"], report["pending"]
+        path = store.path.parent / "kibo_unlocked_report.txt"
+        lines = [
+            "# kibo-farm 未解锁奇波清单（按内置图鉴比对）",
+            f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"本次扫描属性范围：{', '.join(elements)}",
+            (
+                f"图鉴条目 {report['total']} 只｜已解锁 {report['unlocked']}｜"
+                f"确认未捕捉 {len(confirmed)}｜未扫描到 {len(unknown)}"
+            ),
+            "",
+            "## 确认未捕捉（图鉴里仍是黑色剪影）",
+            *([self._report_line(info) for info in confirmed] or ["（无）"]),
+            "",
+            "## 未扫描到（台账无记录，可能只是没扫对应属性或漏卡）",
+            *([self._report_line(info) for info in unknown] or ["（无）"]),
+            "",
+            "## 已解锁但生态任务未完成（待刷）",
+            *([self._report_line(info) for info in pending] or ["（无）"]),
+        ]
+        written = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            written = path
+        except Exception as exc:
+            self.log_info(f"[提示] 未解锁清单写入失败: {exc}")
+        head = "、".join(f"{info.no} {info.name}" for info in confirmed[:10])
+        suffix = "…" if len(confirmed) > 10 else ""
+        self.info_set("未解锁奇波(确认未捕捉)", len(confirmed))
+        self.log_info(
+            f"未解锁奇波：确认未捕捉 {len(confirmed)} 只"
+            + (f"（{head}{suffix}）" if confirmed else "")
+            + f"，未扫描到 {len(unknown)} 只"
+            + (f"；完整清单已写入 {written}" if written else "")
+        )
+        return report
+
+    def _record_locked_cards(self, cards: list[StripCard], element: str, store: KiboFarmStore,
+                             seen: set[str]) -> None:
+        """把本屏的未解锁剪影记入档案：不点击、不进待刷；名字与属性来自内置图鉴。"""
+        for card in cards:
+            if card.unlocked:
+                continue
+            if not card.no:
+                continue
+            if card.no in seen:
+                continue
+            seen.add(card.no)
+            info = self.catalog.get(card.no) if self.catalog.available else None
+            store.upsert_locked(
+                card.no,
+                element=element,
+                name=info.name if info else "",
+                elements=info.elements_text if info else "",
+                catalog_known=bool(info),
+            )
+            detail = f"{info.name}（{info.elements_text}）" if info else "内置图鉴无此编号"
+            self.log_info(f"[未解锁] {card.no} {detail} 剪影已记录")
+
+    def _read_strip_slots(self, frame) -> list[StripCard]:
+        unlocked_centers = detect_unlocked_centers(frame)
+        slots = detect_strip_cards(frame, unlocked_centers)
+        if not slots:
             return []
 
         boxes = self.ocr(0.172, 0.810, 0.858, 0.858, frame=frame, threshold=0.22)
@@ -375,13 +500,21 @@ class KiboCodexScanTask(BaseGameTask):
             if not no:
                 continue
             est_cx = box.x / w + 0.033
-            best_i = min(range(len(card_cxs)), key=lambda i: abs(card_cxs[i] - est_cx))
-            if abs(card_cxs[best_i] - est_cx) <= 0.035:
+            best_i = min(range(len(slots)), key=lambda i: abs(slots[i][0] - est_cx))
+            if abs(slots[best_i][0] - est_cx) <= 0.035:
                 cx_to_no[best_i] = no
 
+        # 只有青蓝徽章检出的卡才可信可点：等距补位出来的槽位位置依赖间距估算，点位可能偏差半个卡宽，
+        # 若也拿来点击，就会点空、白白重试并卡住滑动（原版只点徽章卡）。补位槽位仅用于记录剪影。
         return [
-            (cx, cx_to_no.get(i, ""), self._card_body_hash(frame, cx))
-            for i, cx in enumerate(card_cxs)
+            StripCard(
+                cx,
+                cx_to_no.get(i, ""),
+                self._card_body_hash(frame, cx),
+                unlocked,
+                from_badge=any(abs(cx - center) <= 0.004 for center in unlocked_centers),
+            )
+            for i, (cx, unlocked) in enumerate(slots)
         ]
 
     def _strip_visual(self, frame) -> np.ndarray:
@@ -389,16 +522,33 @@ class KiboCodexScanTask(BaseGameTask):
         return cv2.resize(crop, (160, 40)).astype(np.float32) if crop.size > 0 else np.zeros((40, 160, 3), dtype=np.float32)
 
     def _drag_strip_left(self, span: float = 0.26, y: float = 0.89, duration: float = 0.52) -> tuple[bool, bool]:
-        """温和向左拖动底部奇波栏，终点 ±1px 低速微移消除惯性；松手前多做一次视觉识别判断是否拉出右侧空白（物理触底）。
+        """温和向左拖动底部奇波栏，松手前做一次视觉采样判断是否拉出右侧空白（物理触底）。
 
+        子会话 / 云游戏下 `get_game_hwnd()` 返回 0（窗口不是本地 HWND），原生 SetCursorPos 拖动必然失败，
+        必须改走 `executor.interaction` —— 和点击同一条通道，这也是 ok-ap 自己拖地图的做法。
         返回: (drag_ok, hit_elastic_end)
         """
-        hwnd = self.get_game_hwnd()
-        if not hwnd or not active_and_send_mouse_delta(hwnd, only_activate=True):
-            return False, False
         span = max(0.15, min(0.55, float(span)))
         from_x = min(0.75, 0.50 + span * 0.5)
         to_x = max(0.20, 0.50 - span * 0.5)
+        interaction = getattr(getattr(self, "executor", None), "interaction", None)
+        if interaction is not None and hasattr(interaction, "mouse_down") and hasattr(interaction, "smooth_drag"):
+            start = self.normalize_pos((from_x, y))
+            end = self.normalize_pos((to_x, y))
+            interaction.mouse_down(*start, key="left")
+            try:
+                human_sleep(self, 0.12)
+                interaction.smooth_drag(start, end, duration)
+                human_sleep(self, 0.12)
+            finally:
+                interaction.mouse_up(key="left")
+            held_frame = self.next_frame()
+            hit_elastic_end = self._is_strip_right_empty(held_frame)
+            human_sleep(self, 0.40)
+            return True, hit_elastic_end
+        hwnd = self.get_game_hwnd()
+        if not hwnd or not active_and_send_mouse_delta(hwnd, only_activate=True):
+            return False, False
         w, h = self.width, self.height
         start = (round(from_x * w), round(y * h))
         end = (round(to_x * w), round(y * h))
@@ -424,7 +574,7 @@ class KiboCodexScanTask(BaseGameTask):
         before_frame,
         before_nos: tuple[str, ...],
         span: float,
-    ) -> tuple[bool, bool, object, list[tuple[float, str, object]]]:
+    ) -> tuple[bool, bool, object, list[StripCard]]:
         if self._is_strip_right_empty(before_frame):
             return False, True, before_frame, []
 
@@ -432,6 +582,7 @@ class KiboCodexScanTask(BaseGameTask):
         drag_ok, hit_elastic_end = self._drag_strip_left(span=span, y=0.89, duration=0.52)
         after_frame = self.next_frame()
         if not drag_ok:
+            self.log_info("[横栏] 左滑失败：既不是子会话/云游戏通道也没有可用本地窗口句柄")
             return False, hit_elastic_end, after_frame, []
         after_vis = self._strip_visual(after_frame)
         strip_diff = float(np.mean(np.abs(after_vis - before_vis)))
@@ -482,6 +633,7 @@ class KiboCodexScanTask(BaseGameTask):
 
         human_sleep(self, 0.35)
         visited: set[str] = set()
+        seen_locked: set[str] = set()
         visited_card_hashes: list[object] = []
         failed_retries: dict[str, int] = {}
         scanned_count = 0
@@ -500,6 +652,12 @@ class KiboCodexScanTask(BaseGameTask):
             no, header_name, header_raw = self._read_current_header(frame)
             found, cur, tgt, done, task_kibo_name, raw_text = self._read_skill_task(frame)
             actual_no = no or fallback_no
+            actual_no, calibrated = self._calibrate_no(actual_no, header_name or task_kibo_name)
+            if calibrated:
+                self.log_info(
+                    f"[校准] 编号 OCR 误读，按图鉴名称纠正 {no or fallback_no} → {actual_no}"
+                    f"（名称 {header_name or task_kibo_name}）"
+                )
             if card_hash is not None:
                 visited_card_hashes.append(card_hash)
             if not actual_no:
@@ -523,6 +681,19 @@ class KiboCodexScanTask(BaseGameTask):
                 self.log_info(f"[跳过] {actual_no} {final_name} 未找到主动技能生态任务")
                 return actual_no, header_raw, task_kibo_name
 
+            info = self.catalog.get(actual_no) if self.catalog.available else None
+            catalog_known = info is not None
+            if self.catalog.available and info is None:
+                self._unknown_nos.add(actual_no)
+                self.log_info(f"[提示] {actual_no} 不在内置图鉴中（版本新增或编号识别有误）")
+            if info is not None and normalize_kibo_name(info.name) != normalize_kibo_name(final_name):
+                self.log_info(f"[图鉴校准] {actual_no} OCR={final_name!r} → 图鉴={info.name!r}")
+                final_name = info.name
+
+            star_remaining, star_raw = (-1, "")
+            if getattr(self, "_cfg_read_star_reward", True):
+                star_remaining, star_raw = self._read_star_reward(frame)
+
             entry = store.upsert_scan(
                 no=actual_no,
                 name=final_name,
@@ -532,11 +703,16 @@ class KiboCodexScanTask(BaseGameTask):
                 skill_done=done,
                 raw_task_text=raw_text,
                 preserve_farmed=preserve_farmed,
+                elements=info.elements_text if info else "",
+                catalog_known=catalog_known,
+                star_reward_remaining=star_remaining,
+                star_reward_text=star_raw,
             )
             scanned_count += 1
             watchdog.beat()
             status = "已完成" if entry.skill_done else f"未完成 {entry.skill_current}/{entry.skill_target}"
-            self.log_info(f"[{element}] {entry.no} {entry.name} -> {status}")
+            reward = f"，星结奖励剩余 {entry.star_reward_remaining} 次" if entry.star_reward_remaining >= 0 else ""
+            self.log_info(f"[{element}] {entry.no} {entry.name} -> {status}{reward}")
             self.info_set("当前扫描", f"{element} {entry.no} {entry.name}")
             self.info_set("累计扫描奇波", len(store.entries))
             return actual_no, header_raw, task_kibo_name
@@ -544,7 +720,7 @@ class KiboCodexScanTask(BaseGameTask):
         current_no, current_raw, current_task_name = record_current()
         init_slots = self._read_strip_slots(self.next_frame())
         if init_slots:
-            visited_card_hashes.append(init_slots[0][2])
+            visited_card_hashes.append(init_slots[0].hash)
         no_new_record_scrolls = 0
         reached_elastic_end = False
         checked_partial_right = False
@@ -578,8 +754,13 @@ class KiboCodexScanTask(BaseGameTask):
             watchdog.check(f"扫描 {element} 底部横栏")
             frame = self.next_frame()
             strip_slots = self._read_strip_slots(frame)
+            if getattr(self, "_cfg_record_locked", True):
+                self._record_locked_cards(strip_slots, element, store, seen_locked)
             next_target = next(
-                ((cx, no, chash) for cx, no, chash in strip_slots if not is_card_visited(no, chash)),
+                # 补位槽位若判为已解锁也可点（如贴着右端的 NO.98：徽章被切除、靠彩色卡体救回）；
+                # 位置偏差时点击会失败并被重试机制跳过，不会像以前那样卡住滑动
+                ((card.cx, card.no, card.hash) for card in strip_slots
+                 if card.unlocked and not is_card_visited(card.no, card.hash)),
                 None,
             )
             if next_target is not None:
@@ -627,11 +808,15 @@ class KiboCodexScanTask(BaseGameTask):
                 break
 
             before_nos = tuple(no for _, no, _ in strip_slots)
-            moved, hit_elastic_end, after_frame, after_slots = self._scroll_strip_next(frame, before_nos, span=drag_span)
+            moved, hit_elastic_end, after_frame, after_slots = self._scroll_strip_next(
+                frame, before_nos, span=drag_span
+            )
             if hit_elastic_end:
                 reached_elastic_end = True
 
-            has_unvisited_after = any(not is_card_visited(no, chash) for _, no, chash in after_slots)
+            has_unvisited_after = any(
+                card.from_badge and not is_card_visited(card.no, card.hash) for card in after_slots
+            )
             if has_unvisited_after:
                 no_new_record_scrolls = 0
                 stall_scrolls = 0
@@ -641,6 +826,8 @@ class KiboCodexScanTask(BaseGameTask):
                 try_click_partial_right(after_frame, after_slots)
                 if reached_elastic_end:
                     self.log_info(f"[{element}] 左滑松手前已检测到右侧空白并复检完末尾卡片，确认到达末尾")
+                else:
+                    self.log_info(f"[{element}] 拖动后画面无位移且无可点卡片，确认到达末尾")
                 break
 
             no_new_record_scrolls += 1
@@ -657,6 +844,16 @@ class KiboCodexScanTask(BaseGameTask):
 
     # ── 主入口 ───────────────────────────────────────────
     def run(self):
+        self._cfg_record_locked = bool(self.config.get("记录未解锁奇波", True))
+        self._cfg_read_star_reward = bool(self.config.get("读取星结奖励剩余次数", True))
+        self._cfg_catalog_assist = bool(self.config.get("使用内置图鉴辅助匹配", True))
+        if self.catalog.available:
+            self.log_info(f"内置图鉴已加载：{self.catalog.count} 条（源：{self.catalog.source or 'pet.json'}）")
+        else:
+            self.log_info(
+                f"[提示] {self.catalog.error or '内置图鉴不可用'}：剪影只记录编号，不做名称/属性补全"
+            )
+
         elements = parse_element_list(str(self.config.get("扫描属性列表", "")))
         max_target = max(1, int(self.config.get("统计目标上限(次)", 25)))
         switch_wait = max(0.25, float(self.config.get("切换奇波等待(秒)", 0.55)))
@@ -665,14 +862,20 @@ class KiboCodexScanTask(BaseGameTask):
         preserve_farmed = not bool(self.config.get("重置旧的已刷标记", False))
         beep_enabled = bool(self.config.get("完成后提示音", True))
 
-        frame = self.next_frame()
-        if not (self._is_detail_page(frame) or self._is_overview_page(frame)):
-            self.log_info("[终止] 未检测到星临图志 / キボ図鑑页面，请先手动打开图鉴后再启动本任务。")
+        if not self._wait_codex_page(timeout=6.0):
+            self.log_info(
+                "[终止] 未检测到星临图志 / キボ図鑑页面：请把游戏画面停在图鉴总览页（左上角有图层标题），"
+                "或某只奇波的详情页（右侧有「生态」），再点「运行任务」。"
+            )
             self.info_set("当前状态", "未检测到图鉴页")
             beep_notify(beep_enabled, alert=True)
             return
 
         store = KiboFarmStore()
+        fixed = store.repair_numbers(self.catalog)
+        if fixed:
+            store.save()
+            self.log_info("台账编号修复：" + "、".join(f"{old} → {new}" for old, new in fixed))
         if not preserve_farmed:
             for entry in store.entries.values():
                 entry.farmed = False
@@ -701,11 +904,17 @@ class KiboCodexScanTask(BaseGameTask):
         except WatchdogTimeoutError as exc:
             store.save()
             self.info_set("当前状态", "异常超时已熔断停机")
-            self.log_info(f"[熔断停机] {exc}（已自动保存截至目前的 {len(store.entries)} 条扫描记录）")
+            breach = store.summary(self.catalog, max_target=max_target, elements=elements)
+            self._write_locked_report(store, elements)
+            self.log_info(
+                f"[熔断停机] {exc}（已自动保存 {breach['total']} 条记录：已解锁 {breach['unlocked']} / 剪影 {breach['locked']}，"
+                f"星结奖励剩余可领 {breach['star_reward_total']} 次）"
+            )
             beep_notify(beep_enabled, alert=True)
             return
 
         store.save()
+        summary = store.summary(self.catalog, max_target=max_target, elements=elements)
         pending = store.get_pending(max_target=max_target, elements=elements)
         by_elem: dict[str, int] = {}
         for item in pending:
@@ -713,9 +922,19 @@ class KiboCodexScanTask(BaseGameTask):
 
         self.info_set("当前状态", "扫描完成")
         self.info_set("待刷奇波数", len(pending))
+        self.info_set("未解锁剪影数", summary["locked"])
+        self.info_set("星结奖励剩余可领", summary["star_reward_total"])
         self.log_info(
-            f"图鉴扫描完成！本次扫描 {total_scanned} 只，档案总计 {len(store.entries)} 只；"
+            f"图鉴扫描完成！本次扫描 {total_scanned} 只；"
+            f"档案总计 {summary['total']} 只（已解锁 {summary['unlocked']} / 未解锁剪影 {summary['locked']}）"
+        )
+        self.log_info(
+            f"星结奖励剩余可领 {summary['star_reward_total']} 次（已识别 {summary['star_reward_known']} 只）；"
+            f"图鉴中未知编号 {len(summary['catalog_unknown'])} 个: {summary['catalog_unknown'][:10]}"
+        )
+        self.log_info(
             f"目标 <= {max_target} 次的待刷奇波共 {len(pending)} 只，分布: {by_elem}"
         )
+        self._write_locked_report(store, elements)
         self.log_info(f"清单已保存至: {store.path}")
         beep_notify(beep_enabled, alert=False)

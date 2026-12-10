@@ -15,6 +15,12 @@ INCLUDE_FILES = (
     "kibo_lib/__init__.py",
     "kibo_lib/human.py",
     "kibo_lib/store.py",
+    "kibo_lib/catalog.py",
+    "kibo_lib/strip.py",
+    "kibo_lib/codex_page.py",
+    "kibo_lib/report_view.py",
+    "kibo_report_tab.py",
+    "data/catalog_pet.json",
     "README.md",
     "LICENSE",
 )
