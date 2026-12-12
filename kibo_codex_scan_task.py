@@ -47,6 +47,9 @@ from src.interaction.mouse import active_and_send_mouse_delta, click_down, click
 class KiboCodexScanTask(BaseGameTask):
     """扫描星临图志 / キボ図鑑（中/日服通用），记录奇波主动技能任务进度并生成待刷清单。"""
 
+    # 需在星临图志 / キボ図鑑界面直接启动，关闭新版 ok-ap 启动前自动按 ESC 返回大世界的行为
+    ensure_main_on_start = False
+
     # 总览页 3x7 网格中心坐标（用于从总览页自动点进第一只已解锁奇波）
     _GRID_COLS = (0.118, 0.244, 0.371, 0.498, 0.625, 0.751, 0.878)
     _GRID_ROWS = (0.255, 0.505, 0.760)

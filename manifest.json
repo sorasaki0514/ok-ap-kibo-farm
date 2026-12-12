@@ -1,7 +1,7 @@
 {
   "file_name": "ok-ap-kibo-farm",
   "script_name": "深渊奇波图鉴刷币",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "tasks": [
     ["kibo_codex_scan_task", "KiboCodexScanTask"],
     ["abyss_kibo_farm_task", "AbyssKiboFarmTask"]

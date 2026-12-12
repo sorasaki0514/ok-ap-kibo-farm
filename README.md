@@ -68,7 +68,7 @@
 1. 下载并安装官方最新版 [ok-ap](https://github.com/longer-sausage/ok-ap/releases)（`v0.8.0` 及以上），确认能正常连接你的游戏窗口。
 2. 任选其一：
    - **在线导入（支持自动检查更新）**：在 `ok-ap` 插件页面填入本仓库地址 `sorasaki0514/ok-ap-kibo-farm` 一键拉取最新 Release；
-   - **本地导入**：前往本仓库 [Releases](https://github.com/sorasaki0514/ok-ap-kibo-farm/releases) 页面，下载 **`ok-ap-kibo-farm-v1.0.0.okscript`**，在 `ok-ap` 插件/导入脚本页选择该文件导入。
+   - **本地导入**：前往本仓库 [Releases](https://github.com/sorasaki0514/ok-ap-kibo-farm/releases) 页面，下载最新版本的 **`.okscript`** 插件包（如 `ok-ap-kibo-farm-v1.0.3.okscript`），在 `ok-ap` 插件/导入脚本页选择该文件导入。
 3. 重启 `ok-ap`（或点击重载任务），任务列表中即会出现 **「图鉴扫描待刷奇波」** 与 **「深渊刷奇波技能」**。
 
 > **注意**：如果你此前曾手动把本脚本放进过 `ok_tasks/` 目录，通过插件导入前请先删掉 `ok_tasks/` 里的旧文件，以免任务列表出现两份同名任务。你的进度文件保存在 `user_data/kibo_farm_state.json`，删旧脚本不会丢进度。
@@ -133,7 +133,7 @@
 - **Q：如何手动修改或查看待刷清单？**  
   A：用记事本打开 `ok-ap` 目录下的 `user_data/kibo_farm_state.json`，每只奇波都有清晰的 `name`、`element`、`skill_current/target`、`farmed`、`missing_in_box` 字段，可随时查看或编辑。
 - **Q：怎么自行重新打包 `.okscript`？**  
-  A：克隆本仓库后在根目录运行 `python build_plugin.py`，产物会输出到 `dist/ok-ap-kibo-farm-v1.0.0.okscript`。
+  A：克隆本仓库后在根目录运行 `python build_plugin.py`，产物会输出到 `dist/ok-ap-kibo-farm-v<版本号>.okscript`。
 
 ---
 

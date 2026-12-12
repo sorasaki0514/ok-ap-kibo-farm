@@ -53,6 +53,9 @@ from src.image.combat_hud import _has_enemy_bar, skill_ready
 class AbyssKiboFarmTask(BaseGameTask):
     """深渊（恒渊回影 / 天道の余座）刷奇波技能（国/日服通用，单队/双队深渊自适应，带拟人偏移与异常熔断）。"""
 
+    # 需在深渊编队界面或深渊场内直接启动，关闭新版 ok-ap 启动前自动按 ESC 退出深渊的行为
+    ensure_main_on_start = False
+
     # 右侧 1 队 3 个奇波槽 X 坐标（单队与双队水平对齐一致）
     _SLOT_XS = (0.668, 0.761, 0.854)
     # 双队深渊 1 队在上方 (y=0.415, Lv条 0.432..0.468)；单队深渊居中 (y=0.506, Lv条 0.520..0.558)
