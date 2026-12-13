@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 import re
 
@@ -7,6 +8,7 @@ import cv2
 import numpy as np
 
 try:
+    from .kibo_lib.drawer import AbyssDrawerMixin
     from .kibo_lib.human import (
         TaskWatchdog,
         WatchdogTimeoutError,
@@ -18,13 +20,17 @@ try:
     from .kibo_lib.store import (
         KiboEntry,
         KiboFarmStore,
-        element_matches_text,
+        export_missing_report,
+        format_missing_log_lines,
+        is_better_matched_by_other_entry,
         is_claimed_by_other_entry,
         match_name_in_box,
+        name_similarity_ratio,
         normalize_kibo_name,
         parse_element_list,
     )
 except ImportError:
+    from kibo_lib.drawer import AbyssDrawerMixin
     from kibo_lib.human import (
         TaskWatchdog,
         WatchdogTimeoutError,
@@ -36,9 +42,12 @@ except ImportError:
     from kibo_lib.store import (
         KiboEntry,
         KiboFarmStore,
-        element_matches_text,
+        export_missing_report,
+        format_missing_log_lines,
+        is_better_matched_by_other_entry,
         is_claimed_by_other_entry,
         match_name_in_box,
+        name_similarity_ratio,
         normalize_kibo_name,
         parse_element_list,
     )
@@ -50,19 +59,11 @@ from src.icons import Icons
 from src.image.combat_hud import _has_enemy_bar, skill_ready
 
 
-class AbyssKiboFarmTask(BaseGameTask):
+class AbyssKiboFarmTask(AbyssDrawerMixin, BaseGameTask):
     """深渊（恒渊回影 / 天道の余座）刷奇波技能（国/日服通用，单队/双队深渊自适应，带拟人偏移与异常熔断）。"""
 
     # 需在深渊编队界面或深渊场内直接启动，关闭新版 ok-ap 启动前自动按 ESC 退出深渊的行为
     ensure_main_on_start = False
-
-    # 右侧 1 队 3 个奇波槽 X 坐标（单队与双队水平对齐一致）
-    _SLOT_XS = (0.668, 0.761, 0.854)
-    # 双队深渊 1 队在上方 (y=0.415, Lv条 0.432..0.468)；单队深渊居中 (y=0.506, Lv条 0.520..0.558)
-    _DUAL_TEAM_SLOT_Y = 0.415
-    _DUAL_TEAM_LV_BAND = (0.432, 0.468)
-    _SINGLE_TEAM_SLOT_Y = 0.506
-    _SINGLE_TEAM_LV_BAND = (0.520, 0.558)
 
     _INTRO_BANNER_RE = re.compile(
         r"任意の場所|タップ|閉じる|クリック|点击任意|点击空白|点击屏幕|关闭",
@@ -74,8 +75,6 @@ class AbyssKiboFarmTask(BaseGameTask):
         re.IGNORECASE,
     )
     _FORMATION_ADJUST_RE = re.compile(r"編成調整|编队调整|编成调整|调整编队", re.IGNORECASE)
-    _START_CHALLENGE_RE = re.compile(r"挑戦開始|开始挑战|挑戰開始", re.IGNORECASE)
-    _SHOW_NAME_LABEL_RE = re.compile(r"名前|表示|显示名字|显示名称|名字", re.IGNORECASE)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -103,6 +102,7 @@ class AbyssKiboFarmTask(BaseGameTask):
             "重开按钮文本(正则)": "重新挑战本间|重新挑战|ステージやり直し|再挑戦|再チャレンジ|リトライ|やり直|再戦",
             "确认按钮文本(正则)": "确认|确定|確認|確定|はい|OK",
             "最后一轮后重新挑战": False,
+            "结束后自动打开缺失报告": False,
             "完成后提示音": True,
         })
         self.config_description.update({
@@ -122,11 +122,13 @@ class AbyssKiboFarmTask(BaseGameTask):
             "重开按钮文本(正则)": "ESC 暂停菜单里「重新挑战本间 / ステージやり直し」按钮的 OCR 匹配正则。",
             "确认按钮文本(正则)": "弹窗二次确认按钮的 OCR 匹配正则。",
             "最后一轮后重新挑战": "仅在单组模式生效；关闭时刷满最后一轮直接停手。",
+            "结束后自动打开缺失报告": "自动换队结束且存在仓库缺失奇波时，是否自动用记事本打开 user_data/kibo_missing_report.txt（无论开关都会导出文件并打印日志）。",
             "完成后提示音": "任务完成或异常熔断停机时播放提示音。",
         })
         self._confirm_pattern = re.compile(r"确认|确定|確認|確定|はい|OK", re.IGNORECASE)
         self._active_slot_y = self._DUAL_TEAM_SLOT_Y
         self._active_lv_band = self._DUAL_TEAM_LV_BAND
+        self._session_near_misses: dict[str, tuple[str, float]] = {}
 
     # ── 配置解析与通用工具 ───────────────────────────────
     def _parse_slots(self) -> list[int]:
@@ -150,68 +152,11 @@ class AbyssKiboFarmTask(BaseGameTask):
     def _jitter(self, base: float, spread: float = 0.04) -> float:
         return max(0.02, base + random.uniform(-spread, spread))
 
-    def _crop_rel(self, frame, x1: float, y1: float, x2: float, y2: float) -> np.ndarray:
-        h, w = frame.shape[:2]
-        return frame[
-            max(0, round(y1 * h)):min(h, round(y2 * h)),
-            max(0, round(x1 * w)):min(w, round(x2 * w)),
-            :3,
-        ]
-
     def _warn_if_auto_combat_enabled(self) -> None:
         for task in getattr(self.executor, "trigger_tasks", ()) or ():
             if type(task).__name__ == "AutoCombatTask" and getattr(task, "enabled", False):
                 self.log_info("[提示] 检测到「自动战斗」触发任务已开启，建议先关闭以免抢切人和抢放技能！")
                 return
-
-    # ── 单队居中 vs 双队上排深渊编队布局自适应 ───────────
-    def _detect_formation_layout(self, frame) -> None:
-        """自动判断当前深渊编队是双队（上排 y=0.415）还是单队居中（y=0.506）。"""
-        if frame is None:
-            return
-        # 检查双队第 2 排 Lv 区域 (0.628..0.665) 是否有队伍条/等级徽标
-        row2_dark = 0
-        for sx in self._SLOT_XS:
-            p = self._crop_rel(frame, sx - 0.014, 0.628, sx + 0.034, 0.665)
-            if p.size > 0 and float(np.mean(cv2.cvtColor(p, cv2.COLOR_BGR2GRAY) < 95)) >= 0.055:
-                row2_dark += 1
-
-        # 同时也检查角色等级（左侧角色 Lv 条）在 y=0.628..0.665 是否存在
-        char_row2 = self._crop_rel(frame, 0.60, 0.628, 0.88, 0.665)
-        char_row2_boxes = self.ocr(0.58, 0.615, 0.89, 0.675, frame=frame, threshold=0.30) if row2_dark == 0 else []
-        has_row2 = row2_dark >= 1 or any(
-            b.name and ("lv" in b.name.lower() or "lv." in b.name.lower()) for b in char_row2_boxes
-        )
-
-        if has_row2:
-            self._active_slot_y = self._DUAL_TEAM_SLOT_Y
-            self._active_lv_band = self._DUAL_TEAM_LV_BAND
-            return
-
-        # 若没有第 2 排，对比居中单队 (0.520..0.558) 是否有队伍信息
-        single_dark = sum(
-            1
-            for sx in self._SLOT_XS
-            if (p := self._crop_rel(frame, sx - 0.014, 0.520, sx + 0.034, 0.558)).size > 0
-            and float(np.mean(cv2.cvtColor(p, cv2.COLOR_BGR2GRAY) < 95)) >= 0.055
-        )
-        if single_dark >= 1:
-            self._active_slot_y = self._SINGLE_TEAM_SLOT_Y
-            self._active_lv_band = self._SINGLE_TEAM_LV_BAND
-        else:
-            # 兜底用 OCR 看右侧 Lv 文本主要落在哪个 y 区间
-            lv_boxes = self.ocr(0.58, 0.39, 0.89, 0.58, frame=frame, threshold=0.28)
-            h = frame.shape[0]
-            ys = [(b.y + b.height * 0.5) / h for b in lv_boxes if b.name and "lv" in b.name.lower()]
-            if ys and float(np.median(ys)) >= 0.49:
-                self._active_slot_y = self._SINGLE_TEAM_SLOT_Y
-                self._active_lv_band = self._SINGLE_TEAM_LV_BAND
-            else:
-                self._active_slot_y = self._DUAL_TEAM_SLOT_Y
-                self._active_lv_band = self._DUAL_TEAM_LV_BAND
-
-    def _slot_pos(self, slot_idx: int) -> tuple[float, float]:
-        return (self._SLOT_XS[slot_idx], self._active_slot_y)
 
     # ── 战斗界面状态判定 ─────────────────────────────────
     def _combat_hud_ready(self, frame) -> tuple[bool, int, int]:
@@ -571,12 +516,6 @@ class AbyssKiboFarmTask(BaseGameTask):
         watchdog.record_failure("重开等待新回合超时")
         return False
 
-    def _is_formation_page(self, frame) -> bool:
-        if frame is None or self.is_loading_screen(frame):
-            return False
-        boxes = self.ocr(0.65, 0.80, 0.92, 0.89, frame=frame, threshold=0.30)
-        return any(b.name and self._START_CHALLENGE_RE.search(b.name) for b in boxes)
-
     def _exit_to_formation(self, confirm_pattern: re.Pattern[str], watchdog: TaskWatchdog) -> bool:
         self.info_set("当前状态", "退回深渊编队页")
         if self._is_formation_page(self.next_frame()):
@@ -627,129 +566,7 @@ class AbyssKiboFarmTask(BaseGameTask):
         watchdog.record_failure("退回编队页超时")
         return False
 
-    # ── 深渊编队页自动筛选与换奇波（国/日服 & 单/双队自适应）──
-    def _is_kibo_drawer_open(self, frame) -> bool:
-        if frame is None:
-            return False
-        boxes = self.ocr(0.28, 0.145, 0.43, 0.215, frame=frame, threshold=0.28)
-        return any(b.name and self._SHOW_NAME_LABEL_RE.search(b.name) for b in boxes)
-
-    def _is_show_name_enabled(self, frame) -> bool:
-        patch = self._crop_rel(frame, 0.372, 0.152, 0.415, 0.192)
-        if patch.size == 0:
-            return False
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        yellow = cv2.inRange(hsv, (14, 95, 160), (42, 255, 255))
-        return float(np.count_nonzero(yellow)) / yellow.size >= 0.08
-
-    def _ensure_kibo_drawer_and_names(self, slot_idx: int = 0) -> bool:
-        sx, sy = self._slot_pos(slot_idx)
-        human_click(self, sx, sy, jitter_rel=0.005, after_sleep=0.45)
-        frame = self.next_frame()
-        if not self._is_kibo_drawer_open(frame):
-            human_click(self, sx, sy, jitter_rel=0.005, after_sleep=0.50)
-            frame = self.next_frame()
-        if not self._is_kibo_drawer_open(frame):
-            self.log_info(f"[错误] 点击槽位 {slot_idx + 1} ({sx:.3f}, {sy:.3f}) 后未能打开左侧奇波抽屉")
-            return False
-
-        if not self._is_show_name_enabled(frame):
-            self.log_info("打开「显示名字 / 名前を表示」开关")
-            human_click(self, 0.392, 0.170, jitter_rel=0.003, after_sleep=0.35)
-            if not self._is_show_name_enabled(self.next_frame()):
-                boxes = self.ocr(0.28, 0.145, 0.42, 0.210, frame=self.next_frame(), threshold=0.28)
-                if boxes:
-                    b = boxes[0]
-                    cx = (b.x + b.width) / self.width + 0.025
-                    cy = (b.y + b.height * 0.5) / self.height
-                    human_click(self, min(0.41, cx), cy, jitter_rel=0.003, after_sleep=0.35)
-        return True
-
-    def _is_abyss_filter_modal_open(self, frame) -> bool:
-        if frame is None:
-            return False
-        boxes = self.ocr(0.12, 0.22, 0.32, 0.31, frame=frame, threshold=0.30)
-        return any(b.name and ("フィルター" in b.name or "筛选" in b.name) for b in boxes)
-
-    def _filter_abyss_element(self, element: str, watchdog: TaskWatchdog) -> bool:
-        self.info_set("当前状态", f"深渊筛选：{element}")
-        opened = False
-        for _ in range(3):
-            watchdog.check(f"打开深渊筛选弹窗({element})")
-            frame = self.next_frame()
-            if self._is_abyss_filter_modal_open(frame):
-                opened = True
-                break
-            human_click(self, 0.065, 0.870, jitter_rel=0.004, after_sleep=0.45)
-            if self._is_abyss_filter_modal_open(self.next_frame()):
-                opened = True
-                break
-            human_sleep(self, 0.20)
-
-        if not opened:
-            self.log_info(f"[错误] 无法打开深渊奇波筛选弹窗（目标属性: {element}）")
-            watchdog.record_failure(f"打不开深渊筛选弹窗({element})")
-            return False
-
-        # 点击「重置筛选 / リセット」并滚回顶部避免位置偏移跳过火属性
-        frame = self.next_frame()
-        reset_boxes = self.ocr(0.50, 0.77, 0.68, 0.86, frame=frame, threshold=0.30)
-        reset_btn = next((b for b in reset_boxes if b.name and ("リセット" in b.name or "重置" in b.name)), None)
-        if reset_btn is not None:
-            human_click(self, reset_btn, after_sleep=0.25)
-        else:
-            human_click(self, 0.596, 0.815, jitter_rel=0.008, after_sleep=0.25)
-
-        self.scroll_relative(0.50, 0.52, 25)
-        human_sleep(self, 0.20)
-
-        target_box = None
-        for _ in range(10):
-            watchdog.check(f"深渊筛选查找{element}")
-            frame = self.next_frame()
-            fh = frame.shape[0] if frame is not None else self.height
-            boxes = self.ocr(0.22, 0.30, 0.78, 0.76, frame=frame, threshold=0.28)
-            for b in boxes:
-                if b.name and element_matches_text(element, b.name):
-                    cy_rel = (b.y + b.height * 0.5) / max(1, fh)
-                    if 0.315 <= cy_rel <= 0.745:
-                        target_box = b
-                        break
-            if target_box is not None:
-                break
-            self.scroll_relative(0.50, 0.52, -5)
-            human_sleep(self, 0.32)
-
-        if target_box is None:
-            self.log_info(f"[错误] 深渊筛选弹窗未找到「{element}」")
-            human_click(self, 0.875, 0.255, jitter_rel=0.004, after_sleep=0.30)
-            watchdog.record_failure(f"深渊筛选未找到{element}")
-            return False
-
-        self.log_info(f"深渊筛选命中「{target_box.name}」，点击勾选")
-        human_click(self, target_box, after_sleep=0.30)
-
-        for confirm_try in range(3):
-            watchdog.check(f"确认深渊筛选({element})")
-            frame = self.next_frame()
-            if not self._is_abyss_filter_modal_open(frame):
-                watchdog.beat()
-                return True
-            confirm_boxes = self.ocr(0.65, 0.77, 0.85, 0.86, frame=frame, threshold=0.25)
-            confirm_btn = next((b for b in confirm_boxes if b.name and ("確認" in b.name or "确认" in b.name)), None)
-            if confirm_btn is not None:
-                human_click(self, confirm_btn, after_sleep=0.55)
-            else:
-                human_click(self, 0.746, 0.815, jitter_rel=0.008, after_sleep=0.55)
-
-            if not self._is_abyss_filter_modal_open(self.next_frame()):
-                watchdog.beat()
-                return True
-            self.log_info(f"第 {confirm_try + 1} 次点击筛选确认后弹窗仍开着，补点一次")
-
-        watchdog.record_failure(f"深渊筛选确认未关闭({element})")
-        return False
-
+    # ── 深渊编队页右侧槽位装载校验与换奇波 ────────────────
     def _is_card_equipped_in_current_slot(self, frame, cx: float, cy: float) -> bool:
         """检测左侧奇波卡片是否带有浅青蓝发光底框（代表已装备在当前选中的槽位上，再点会卸下）。"""
         patch = self._crop_rel(frame, cx - 0.035, cy - 0.045, cx + 0.035, cy + 0.040)
@@ -778,291 +595,6 @@ class AbyssKiboFarmTask(BaseGameTask):
     def _slot_kibo_patch(self, frame, slot_idx: int) -> np.ndarray:
         sx, sy = self._slot_pos(slot_idx)
         return self._crop_rel(frame, sx - 0.024, sy - 0.040, sx + 0.024, sy + 0.040)
-
-    _HOUSE_LABEL_RE = re.compile(r"(?:小屋|ハウス|仓库|倉庫|ボックス|box|\d+号)", re.IGNORECASE)
-    _DRAWER_COL_XS = (0.080, 0.155, 0.230, 0.305, 0.381)
-
-    class _PillOcrBox:
-        __slots__ = ("x", "y", "width", "height", "name", "confidence")
-
-        def __init__(self, x: int, y: int, width: int, height: int, name: str, confidence: float):
-            self.x = x
-            self.y = y
-            self.width = width
-            self.height = height
-            self.name = name
-            self.confidence = confidence
-
-    def _read_kibo_house_label(self, frame) -> str:
-        """读取左侧奇波抽屉顶部的分仓名称（如 奇波小屋1号 / キボハウス1）；筛选合并时若未显示则返回空串。"""
-        if frame is None:
-            return ""
-        boxes = self.ocr(0.180, 0.172, 0.286, 0.220, frame=frame, threshold=0.28)
-        text = "".join((b.name or "").strip() for b in sorted(boxes, key=lambda b: b.x))
-        if text and self._HOUSE_LABEL_RE.search(text):
-            return text
-        return ""
-
-    def _detect_drawer_name_pills(self, frame) -> list[tuple[int, int, int, int]]:
-        """基于 5 列固定网格与深灰名牌条行投影，精准切出左侧仓库所有奇波名字胶囊，彻底避开上方像素立绘与底座干扰。"""
-        if frame is None or frame.size == 0:
-            return []
-        h, w = frame.shape[:2]
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        S = hsv[:, :, 1]
-        V = hsv[:, :, 2]
-
-        is_dark = (S <= 60) & (V >= 28) & (V <= 170)
-        is_white = (S <= 60) & (V >= 165)
-        is_neutral = (S <= 65)
-        hgrad = np.abs(np.diff(gray.astype(np.int16), axis=1))
-        hgrad = np.pad(hgrad, ((0, 0), (0, 1)))
-
-        y_min = int(h * 0.225)
-        y_max = int(h * 0.850)
-        if y_max <= y_min + 20:
-            return []
-
-        pill_h = max(8, int(round(h * 0.0165)))
-        half_pw = max(10, int(round(w * 0.019)))
-        kernel = np.ones(pill_h, dtype=np.float32) / pill_h
-        gap_start = pill_h // 2 + max(2, int(round(h * 0.004)))
-        gap_len = max(4, int(round(h * 0.014)))
-        k_gap = np.ones(gap_len, dtype=np.float32) / gap_len
-        gap_shift = gap_start + gap_len // 2
-
-        col_scores = np.zeros((len(self._DRAWER_COL_XS), y_max - y_min), dtype=np.float32)
-        for ci, cx_rel in enumerate(self._DRAWER_COL_XS):
-            cx = int(round(cx_rel * w))
-            x1 = max(0, cx - half_pw)
-            x2 = min(w, cx + half_pw)
-            if x2 <= x1:
-                continue
-            dark_y = is_dark[y_min:y_max, x1:x2].mean(axis=1)
-            white_y = is_white[y_min:y_max, x1:x2].mean(axis=1)
-            neut_y = is_neutral[y_min:y_max, x1:x2].mean(axis=1)
-            grad_y = hgrad[y_min:y_max, x1:x2].mean(axis=1)
-
-            d_avg = np.convolve(dark_y, kernel, mode="same")
-            w_avg = np.convolve(white_y, kernel, mode="same")
-            n_avg = np.convolve(neut_y, kernel, mode="same")
-            g_avg = np.convolve(grad_y, kernel, mode="same")
-
-            gap_dark = np.convolve(dark_y, k_gap, mode="same")
-            below_dark = np.roll(gap_dark, -gap_shift)
-            below_dark[-gap_shift:] = 0.0
-
-            # 真名牌胶囊：核心深灰占比高 + 含白字横向纹理梯度 + 紧贴下方是干净浅灰行间距（排除立绘底座误锁）
-            valid = (
-                (d_avg >= 0.34)
-                & (w_avg >= 0.02)
-                & (n_avg >= 0.76)
-                & (g_avg >= 2.0)
-                & (below_dark <= 0.16)
-            )
-            col_scores[ci] = np.where(valid, d_avg * np.minimum((g_avg + 4.0) / 22.0, 1.5) * n_avg, 0.0)
-
-        row_profile = col_scores.sum(axis=0)
-        min_dist = int(round(h * 0.095))
-        peaks: list[int] = []
-        prof = row_profile.copy()
-        while True:
-            idx = int(np.argmax(prof))
-            if float(prof[idx]) < 0.06:
-                break
-            peaks.append(y_min + idx)
-            prof[max(0, idx - min_dist):min(len(prof), idx + min_dist + 1)] = 0.0
-        peaks.sort()
-
-        pills: list[tuple[int, int, int, int]] = []
-        crop_half_w = max(18, int(round(w * 0.035)))
-        crop_half_h = max(7, int(round(h * 0.012)))
-        for py_center in peaks:
-            local_i = py_center - y_min
-            lo = max(0, local_i - 4)
-            hi = min(col_scores.shape[1], local_i + 5)
-            for ci, cx_rel in enumerate(self._DRAWER_COL_XS):
-                cx = int(round(cx_rel * w))
-                best_local = int(np.argmax(col_scores[ci, lo:hi])) + lo
-                if col_scores[ci, best_local] < 0.03:
-                    continue
-                cy = y_min + best_local
-                x1 = max(0, cx - crop_half_w)
-                x2 = min(w, cx + crop_half_w)
-                y1 = max(0, cy - crop_half_h)
-                y2 = min(h, cy + crop_half_h)
-                if x2 > x1 + 8 and y2 > y1 + 4:
-                    pills.append((x1, y1, x2 - x1, y2 - y1))
-        return pills
-
-    def _extract_clean_pill_crop(self, frame, cx: int, cy: int) -> np.ndarray:
-        """从深灰名牌胶囊内部精准裁切纯文字区域并补齐统一深灰底边（严格贴合 rec.onnx 48px 输入，去除立绘底座与圆角白边干扰）。"""
-        h, w = frame.shape[:2]
-        sw = max(24, int(round(w * 0.039)))
-        sh = max(8, int(round(h * 0.015)))
-        x0, y0 = max(0, cx - sw), max(0, cy - sh)
-        x1, y1 = min(w, cx + sw), min(h, cy + sh)
-        patch = frame[y0:y1, x0:x1, :3]
-        if patch.size == 0:
-            return np.full((48, 96, 3), 76, dtype=np.uint8)
-
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-        S, V = hsv[:, :, 1], hsv[:, :, 2]
-
-        ph, pw = gray.shape
-        mid_x = min(pw - 1, max(0, cx - x0))
-        mid_y = min(ph - 1, max(0, cy - y0))
-
-        # 1) 定位胶囊垂直净区间 [ty1, ty2]，避开上方立绘底座边缘
-        core_x1 = max(0, mid_x - int(w * 0.020))
-        core_x2 = min(pw, mid_x + int(w * 0.020))
-        dark_in_core = (
-            (S[:, core_x1:core_x2] <= 60)
-            & (V[:, core_x1:core_x2] >= 30)
-            & (V[:, core_x1:core_x2] <= 165)
-        ).mean(axis=1)
-        y_lo, y_hi = max(0, mid_y - 3), min(ph, mid_y + 4)
-        best_y = int(np.argmax(dark_in_core[y_lo:y_hi])) + y_lo
-        ty1 = best_y
-        while ty1 > 0 and dark_in_core[ty1 - 1] >= 0.35:
-            ty1 -= 1
-        ty2 = best_y
-        while ty2 + 1 < ph and dark_in_core[ty2 + 1] >= 0.35:
-            ty2 += 1
-        max_pill_h = max(8, int(round(h * 0.020)))
-        if ty2 - ty1 + 1 > max_pill_h:
-            ty1 = ty2 - max_pill_h + 1
-
-        # 2) 用整条垂直带（内缩前）确定胶囊水平范围：胶囊内每列上下边距必含深灰像素，胶囊外则全为浅灰底
-        full_v = V[ty1:ty2 + 1, :]
-        full_s = S[ty1:ty2 + 1, :]
-        col_is_pill = (full_v.min(axis=0) <= 152) & (np.median(full_s, axis=0) <= 60)
-        tx1 = mid_x
-        while tx1 > 0 and col_is_pill[tx1 - 1]:
-            tx1 -= 1
-        tx2 = mid_x
-        while tx2 + 1 < pw and col_is_pill[tx2 + 1]:
-            tx2 += 1
-
-        # 1080p 及以上内缩 1px，剥离上下抗锯齿边与底座接缝
-        if ty2 - ty1 >= 10:
-            ty1 += 1
-            ty2 -= 1
-
-        # 内缩切掉左右圆角弧边，防止被误读成括号或杂字符
-        cap_trim = max(2, int(round(w * 0.0022)))
-        if tx2 - tx1 > cap_trim * 2 + 10:
-            tx1 += cap_trim
-            tx2 -= cap_trim
-
-        # 3) 贴紧白色字迹左右边界，外侧统一用胶囊纯色深灰补边
-        inner_g = gray[ty1:ty2 + 1, tx1:tx2 + 1]
-        if inner_g.size > 0:
-            bg_val = int(np.percentile(inner_g, 20))
-            text_cols = np.where(inner_g.max(axis=0) >= max(bg_val + 42, 142))[0]
-            if len(text_cols) >= 3:
-                pad_x = max(1, int(round(w * 0.0015)))
-                lx1 = max(0, int(text_cols[0]) - pad_x)
-                lx2 = min(inner_g.shape[1] - 1, int(text_cols[-1]) + pad_x)
-                tx1, tx2 = tx1 + lx1, tx1 + lx2
-
-        clean = patch[ty1:ty2 + 1, tx1:tx2 + 1]
-        if clean.shape[0] < 4 or clean.shape[1] < 6:
-            clean = patch
-
-        bg_color = tuple(int(v) for v in np.percentile(clean.reshape(-1, 3), 18, axis=0))
-        scale = max(1.0, 34.0 / max(clean.shape[0], 1))
-        up = cv2.resize(clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        return cv2.copyMakeBorder(up, 7, 7, 14, 14, cv2.BORDER_CONSTANT, value=bg_color)
-
-    def _ocr_drawer_name_pills(self, frame):
-        """对左侧奇波抽屉做名牌胶囊内部精裁 + 批量定向 OCR，避免整图 det 漏框与圆角/立绘底座干扰。"""
-        pills = self._detect_drawer_name_pills(frame)
-        if len(pills) < 2:
-            return []
-
-        raw_crops: list[np.ndarray] = [
-            self._extract_clean_pill_crop(frame, px + pw // 2, py + ph // 2)
-            for px, py, pw, ph in pills
-        ]
-
-        results: list[AbyssKiboFarmTask._PillOcrBox] = []
-
-        # 优先路径：直接批量调用 onnxocr 的 text_recognizer（跳过易漏框的 det，速度更快且召回接近 100%）
-        ocr_lib = None
-        try:
-            if hasattr(self, "executor") and self.executor is not None:
-                ocr_lib = self.executor.ocr_lib("default")
-        except Exception:
-            ocr_lib = None
-
-        text_recognizer = getattr(ocr_lib, "text_recognizer", None) if ocr_lib is not None else None
-        if callable(text_recognizer):
-            try:
-                rec_out = text_recognizer(raw_crops)
-                rec_list = rec_out[0] if isinstance(rec_out, tuple) else rec_out
-
-                # 对少量低置信度胶囊补做一次白底黑字反色增强识别，兜底复杂汉字/浊音假名
-                retry_indices: list[int] = []
-                retry_crops: list[np.ndarray] = []
-                for idx, (txt, sc) in enumerate(rec_list):
-                    if not txt or float(sc) < 0.80:
-                        gray = cv2.cvtColor(raw_crops[idx], cv2.COLOR_BGR2GRAY)
-                        inv = 255 - gray
-                        lo_p, hi_p = np.percentile(inv, [5, 78])
-                        if hi_p > lo_p + 10:
-                            inv = np.clip((inv.astype(np.float32) - lo_p) * (255.0 / (hi_p - lo_p)), 0, 255).astype(np.uint8)
-                        inv = cv2.copyMakeBorder(inv, 4, 4, 10, 10, cv2.BORDER_CONSTANT, value=255)
-                        retry_indices.append(idx)
-                        retry_crops.append(cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR))
-
-                retry_map: dict[int, tuple[str, float]] = {}
-                if retry_crops:
-                    r_out = text_recognizer(retry_crops)
-                    r_list = r_out[0] if isinstance(r_out, tuple) else r_out
-                    for idx, item in zip(retry_indices, r_list):
-                        retry_map[idx] = (str(item[0] or "").strip(), float(item[1] or 0.0))
-
-                for idx, ((px, py, pw, ph), (txt, sc)) in enumerate(zip(pills, rec_list)):
-                    t1, s1 = str(txt or "").strip(), float(sc or 0.0)
-                    t2, s2 = retry_map.get(idx, ("", 0.0))
-                    if t1 and s1 >= 0.25:
-                        results.append(self._PillOcrBox(px, py, pw, ph, t1, s1))
-                    if t2 and s2 >= 0.35 and normalize_kibo_name(t2) != normalize_kibo_name(t1):
-                        results.append(self._PillOcrBox(px, py, pw, ph, t2, s2))
-
-                if results:
-                    return results
-            except Exception as e:
-                self.log_info(f"[提示] 名牌定向批量识别回退至标准 OCR: {e}")
-
-        # 通用兼容路径（非 onnxocr 后端）：将干净的名牌胶囊竖向拼在纯色画布上再走 self.ocr
-        try:
-            max_cw = max(c.shape[1] for c in raw_crops)
-            slot_h = 74
-            canvas = np.full((slot_h * len(raw_crops) + 20, max_cw + 40, 3), 224, dtype=np.uint8)
-            for idx, crop in enumerate(raw_crops):
-                ch, cw = crop.shape[:2]
-                y0 = 10 + idx * slot_h + max(0, (slot_h - ch) // 2)
-                x0 = 20
-                canvas[y0:y0 + ch, x0:x0 + cw] = crop
-            strip_boxes = self.ocr(0.0, 0.0, 1.0, 1.0, frame=canvas, threshold=0.25)
-            for b in strip_boxes:
-                txt = (b.name or "").strip()
-                if not txt:
-                    continue
-                idx = int((b.y + b.height * 0.5 - 10) // slot_h)
-                if 0 <= idx < len(pills):
-                    px, py, pw, ph = pills[idx]
-                    results.append(self._PillOcrBox(px, py, pw, ph, txt, float(getattr(b, "confidence", 0.8))))
-            if results:
-                return results
-        except Exception:
-            pass
-
-        return []
 
     def _equip_one_slot_from_element(
         self,
@@ -1099,6 +631,7 @@ class AbyssKiboFarmTask(BaseGameTask):
         failed_nos_this_pass: set[str] = set()
         near_misses: dict[str, tuple[str, float]] = {}
         completed_all_houses = False
+        last_drawer_frame = None
 
         for house_pass in range(8):
             frame = self.next_frame()
@@ -1122,6 +655,7 @@ class AbyssKiboFarmTask(BaseGameTask):
                     self.log_info("[警告] 扫屏时奇波抽屉不可见（可能被筛选弹窗遮挡），终止本属性扫描以免误标")
                     return None
 
+                last_drawer_frame = frame
                 h, w = frame.shape[:2]
                 pill_boxes = self._ocr_drawer_name_pills(frame)
                 boxes = list(pill_boxes)
@@ -1145,10 +679,17 @@ class AbyssKiboFarmTask(BaseGameTask):
                                     continue
                                 if hit is None or score > hit[2]:
                                     hit = (entry, box, score, center_ratio)
-                            elif score >= 0.55:
-                                prev_nm = near_misses.get(entry.no)
-                                if prev_nm is None or score > prev_nm[1]:
-                                    near_misses[entry.no] = (text, score)
+                            else:
+                                y_top_rel = box.y / max(1, h)
+                                y_bot_rel = (box.y + box.height) / max(1, h)
+                                if not (y_top_rel <= 0.236 or y_bot_rel >= 0.840):
+                                    sim = score if score > 0 else name_similarity_ratio(text, entry.name)
+                                    if sim >= 0.62:
+                                        better_other, _, _ = is_better_matched_by_other_entry(text, entry, sim, store.entries)
+                                        if not better_other:
+                                            prev_nm = near_misses.get(entry.no)
+                                            if prev_nm is None or sim > prev_nm[1]:
+                                                near_misses[entry.no] = (text, sim)
                     return hit
 
                 best_hit = _match_candidates(pill_boxes)
@@ -1298,7 +839,10 @@ class AbyssKiboFarmTask(BaseGameTask):
             completed_all_houses = True
             break
 
-        if completed_all_houses and saw_valid_labels >= 3 and remaining_by_no:
+        trusted_drawer_scan = saw_valid_labels >= 1 or (
+            last_drawer_frame is not None and not self._has_any_drawer_cards(last_drawer_frame)
+        )
+        if completed_all_houses and trusted_drawer_scan and remaining_by_no:
             truly_missing = [e for e in remaining_by_no.values() if e.no not in failed_nos_this_pass]
             if truly_missing:
                 missing_names = ", ".join(f"{e.no} {e.name}" for e in truly_missing)
@@ -1315,6 +859,8 @@ class AbyssKiboFarmTask(BaseGameTask):
                     suffix = f" ...等共 {len(seen_raw_names)} 种" if len(seen_raw_names) > 50 else f" (共 {len(seen_raw_names)} 种)"
                     self.log_info(f"[{element}] 本轮仓库名牌 OCR 实际识别到: {preview}{suffix}")
                 for entry in truly_missing:
+                    if entry.no in near_misses:
+                        self._session_near_misses[entry.no] = near_misses[entry.no]
                     store.mark_missing(entry.no)
                 watchdog.beat()
         return None
@@ -1583,11 +1129,40 @@ class AbyssKiboFarmTask(BaseGameTask):
         )
         self._confirm_pattern = confirm_pattern
         restart_after_last = bool(self.config.get("最后一轮后重新挑战", False))
+        auto_open_missing = bool(self.config.get("结束后自动打开缺失报告", False))
         beep_enabled = bool(self.config.get("完成后提示音", True))
+        self._session_near_misses = {}
 
         self._warn_if_auto_combat_enabled()
         watchdog = TaskWatchdog(self, stall_timeout=stall_timeout, max_consecutive_failures=3)
         started_at = self.active_time()
+        active_store: KiboFarmStore | None = None
+
+        def _finalize_missing_summary(store_obj: KiboFarmStore, *, allow_auto_open: bool) -> None:
+            missing_all = store_obj.get_missing_in_box(elements=filter_elements, max_target=None)
+            self.info_set("仓库缺失数", len(missing_all))
+            report_path = export_missing_report(
+                store_obj,
+                elements=filter_elements,
+                near_misses=self._session_near_misses,
+                source="深渊刷奇波技能",
+                priority_max_target=min(25, max_target),
+            )
+            if missing_all:
+                for line in format_missing_log_lines(
+                    store_obj,
+                    elements=filter_elements,
+                    near_misses=self._session_near_misses,
+                    priority_max_target=min(25, max_target),
+                ):
+                    self.log_info(line)
+                self.log_info(f"未刷满且仓库缺失清单已更新至: {report_path}")
+                if allow_auto_open and auto_open_missing:
+                    try:
+                        if hasattr(os, "startfile"):
+                            os.startfile(str(report_path))
+                    except Exception as exc:
+                        self.log_info(f"[提示] 无法自动打开缺失报告: {exc}")
 
         try:
             # ── 模式 1：单组手动换队模式 ──
@@ -1619,8 +1194,18 @@ class AbyssKiboFarmTask(BaseGameTask):
 
             # ── 模式 2：图鉴清单全自动换队连刷模式 ──
             store = KiboFarmStore()
+            active_store = store
             pending = store.get_pending(max_target=max_target, elements=filter_elements)
             if not pending:
+                missing_existing = store.get_missing_in_box(elements=filter_elements, max_target=None)
+                if missing_existing:
+                    self.log_info(
+                        f"[完成] 可刷奇波已清空；另有 {len(missing_existing)} 只未刷满奇波标记为仓库缺失（详见下方清单与缺失报告）。"
+                    )
+                    _finalize_missing_summary(store, allow_auto_open=True)
+                    self.info_set("当前状态", "可刷清单为空(含仓库缺失)")
+                    beep_notify(beep_enabled, alert=False)
+                    return
                 self.log_info(
                     f"[终止] 本地清单中没有符合条件（目标 <= {max_target} 次）的待刷奇波。"
                     f"请先打开图鉴运行「图鉴扫描待刷奇波」！（清单文件: {store.path}）"
@@ -1706,8 +1291,11 @@ class AbyssKiboFarmTask(BaseGameTask):
             self.log_info(
                 f"全自动换队连刷结束！共完成 {batch_no} 批 / {total_farmed_kibos} 只奇波，总耗时 {elapsed / 60:.1f} 分钟。"
             )
+            _finalize_missing_summary(store, allow_auto_open=True)
             beep_notify(beep_enabled, alert=False)
         except WatchdogTimeoutError as exc:
             self.info_set("当前状态", "异常超时已熔断停机")
             self.log_info(f"[熔断停机] {exc}")
+            if active_store is not None and active_store.get_missing_in_box(elements=filter_elements, max_target=None):
+                _finalize_missing_summary(active_store, allow_auto_open=False)
             beep_notify(beep_enabled, alert=True)

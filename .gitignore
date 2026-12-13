@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 *.pyo
 dist/
+cache/
 .venv/
 *.json.tmp
+*.txt.tmp
 kibo_farm_state.json
+kibo_missing_report.txt

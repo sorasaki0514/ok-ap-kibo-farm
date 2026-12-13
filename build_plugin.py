@@ -11,8 +11,10 @@ DIST = ROOT / "dist"
 INCLUDE_FILES = (
     "manifest.json",
     "kibo_codex_scan_task.py",
+    "kibo_box_audit_task.py",
     "abyss_kibo_farm_task.py",
     "kibo_lib/__init__.py",
+    "kibo_lib/drawer.py",
     "kibo_lib/human.py",
     "kibo_lib/store.py",
     "README.md",

@@ -94,6 +94,12 @@ def get_state_file_path() -> Path:
     return user_data_path
 
 
+def get_missing_report_path(state_path: Path | str | None = None) -> Path:
+    """未刷满且仓库缺失奇波清单的可读纯文本报告路径（默认 user_data/kibo_missing_report.txt）。"""
+    base = Path(state_path) if state_path is not None else get_state_file_path()
+    return base.parent / "kibo_missing_report.txt"
+
+
 def normalize_element(raw: str) -> str:
     text = str(raw or "").strip()
     if text in ELEMENT_OCR_VARIANTS:
@@ -196,6 +202,19 @@ def names_match(candidate: str, target: str) -> float:
     return match_name_in_box(candidate, target)[0]
 
 
+def name_similarity_ratio(candidate: str, target: str) -> float:
+    """计算规范化后的原始字符相似度 [0..1]，用于捕捉未达精确匹配阈值的疑似 OCR 近似名。"""
+    a = normalize_kibo_name(candidate)
+    b = normalize_kibo_name(target)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    return SequenceMatcher(None, a, b).ratio()
+
+
 def is_claimed_by_other_entry(
     candidate: str,
     target_entry: KiboEntry,
@@ -222,6 +241,39 @@ def is_claimed_by_other_entry(
     if best_other_score >= max(0.90, target_score + 0.05):
         return True, best_other_label, best_other_score
     return False, "", best_other_score
+
+
+def is_better_matched_by_other_entry(
+    candidate: str,
+    target_entry: KiboEntry,
+    target_sim: float,
+    all_entries: dict[str, KiboEntry],
+) -> tuple[bool, str, float]:
+    """判断近似 OCR 文本是否明显更像图鉴里的另一只奇波（防止已有奇波的片假名抖动误挂到缺失奇波上）。"""
+    if not all_entries:
+        return False, "", 0.0
+    target_norm = normalize_kibo_name(target_entry.name)
+    target_elem = normalize_element(target_entry.element)
+    best_other_label = ""
+    best_other_sim = 0.0
+    best_same_elem = False
+    for other in all_entries.values():
+        if other.no == target_entry.no:
+            continue
+        if normalize_kibo_name(other.name) == target_norm:
+            continue
+        sim = name_similarity_ratio(candidate, other.name)
+        same_elem = normalize_element(other.element) == target_elem
+        if sim > best_other_sim or (sim == best_other_sim and same_elem and not best_same_elem):
+            best_other_sim = sim
+            best_other_label = f"{other.no} {other.name}"
+            best_same_elem = same_elem
+    if best_other_sim >= 0.92:
+        return True, best_other_label, best_other_sim
+    margin = 0.015 if best_same_elem else 0.04
+    if best_other_sim >= target_sim + margin:
+        return True, best_other_label, best_other_sim
+    return False, "", best_other_sim
 
 
 @dataclass
@@ -348,6 +400,61 @@ class KiboFarmStore:
             entry.missing_in_box = False
         self.save()
 
+    def apply_box_audit(
+        self,
+        *,
+        found_nos: set[str] | list[str],
+        missing_nos: set[str] | list[str],
+    ) -> None:
+        """批量写入仓库盘点结果：命中的清除 missing_in_box，未命中的标记 missing_in_box。"""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        changed = False
+        for no in found_nos:
+            entry = self.entries.get(no)
+            if entry is not None:
+                entry.missing_in_box = False
+                entry.updated_at = now
+                changed = True
+        for no in missing_nos:
+            entry = self.entries.get(no)
+            if entry is not None:
+                entry.missing_in_box = True
+                entry.updated_at = now
+                changed = True
+        if changed:
+            self.save()
+
+    def get_unmaxed(
+        self,
+        *,
+        elements: list[str] | None = None,
+        include_missing: bool = True,
+        max_target: int | None = None,
+        ignore_farmed: bool = False,
+    ) -> list[KiboEntry]:
+        """获取所有未刷满的奇波（默认含 <=25 档与 50 档等高目标，支持按属性/上限过滤）。"""
+        norm_elems = [normalize_element(e) for e in elements] if elements else None
+        elem_order = {e: i for i, e in enumerate(norm_elems or ALL_ELEMENTS)}
+        allowed = set(norm_elems) if norm_elems else None
+        result: list[KiboEntry] = []
+        for entry in self.entries.values():
+            if not entry.name:
+                continue
+            if entry.skill_done:
+                continue
+            if not ignore_farmed and entry.farmed:
+                continue
+            if not include_missing and entry.missing_in_box:
+                continue
+            if max_target is not None and entry.skill_target > 0 and entry.skill_target > max_target:
+                continue
+            if allowed is not None and normalize_element(entry.element) not in allowed:
+                continue
+            result.append(entry)
+
+        result.sort(key=lambda e: (elem_order.get(normalize_element(e.element), 999), kibo_no_sort_key(e.no)))
+        return result
+
     def get_pending(
         self,
         *,
@@ -355,22 +462,208 @@ class KiboFarmStore:
         elements: list[str] | None = None,
         include_missing: bool = False,
     ) -> list[KiboEntry]:
-        norm_elems = [normalize_element(e) for e in elements] if elements else None
-        elem_order = {e: i for i, e in enumerate(norm_elems or ALL_ELEMENTS)}
-        allowed = set(norm_elems) if norm_elems else None
-        pending: list[KiboEntry] = []
-        for entry in self.entries.values():
-            if not entry.name:
-                continue
-            if entry.skill_done or entry.farmed:
-                continue
-            if not include_missing and entry.missing_in_box:
-                continue
-            if entry.skill_target > 0 and entry.skill_target > max_target:
-                continue
-            if allowed is not None and normalize_element(entry.element) not in allowed:
-                continue
-            pending.append(entry)
+        return self.get_unmaxed(
+            elements=elements,
+            include_missing=include_missing,
+            max_target=max_target,
+            ignore_farmed=False,
+        )
 
-        pending.sort(key=lambda e: (elem_order.get(normalize_element(e.element), 999), kibo_no_sort_key(e.no)))
-        return pending
+    def get_missing_in_box(
+        self,
+        *,
+        elements: list[str] | None = None,
+        max_target: int | None = None,
+        ignore_farmed: bool = False,
+    ) -> list[KiboEntry]:
+        """获取所有未刷满且标记为仓库缺失（missing_in_box=True）的奇波。"""
+        unmaxed = self.get_unmaxed(
+            elements=elements,
+            include_missing=True,
+            max_target=max_target,
+            ignore_farmed=ignore_farmed,
+        )
+        return [e for e in unmaxed if e.missing_in_box]
+
+
+def _group_entries_by_element(
+    entries: list[KiboEntry],
+    element_order: list[str] | None = None,
+) -> list[tuple[str, list[KiboEntry]]]:
+    order_list = [normalize_element(e) for e in element_order] if element_order else list(ALL_ELEMENTS)
+    order_map = {e: i for i, e in enumerate(order_list)}
+    buckets: dict[str, list[KiboEntry]] = {}
+    for entry in entries:
+        el = normalize_element(entry.element) or "未知属性"
+        buckets.setdefault(el, []).append(entry)
+    ordered_elems = sorted(buckets.keys(), key=lambda el: (order_map.get(el, 999), el))
+    return [(el, buckets[el]) for el in ordered_elems]
+
+
+def _format_progress_tag(entry: KiboEntry) -> str:
+    if entry.skill_target > 0:
+        return f"{entry.skill_current}/{entry.skill_target}"
+    return "未识别目标"
+
+
+def format_missing_report(
+    store: KiboFarmStore,
+    *,
+    elements: list[str] | None = None,
+    audited_elements: list[str] | None = None,
+    near_misses: dict[str, tuple[str, float]] | None = None,
+    source: str = "盘点仓库缺失奇波",
+    priority_max_target: int = 25,
+    ignore_farmed: bool = False,
+) -> str:
+    """生成易读的「未刷满且仓库缺失奇波」纯文本报告，自动区分 <=25 档（优先）与 50 档等高目标（可选）。"""
+    near_map = near_misses or {}
+    unmaxed_all = store.get_unmaxed(
+        elements=elements,
+        include_missing=True,
+        max_target=None,
+        ignore_farmed=ignore_farmed,
+    )
+    unmaxed_priority = [e for e in unmaxed_all if e.skill_target <= priority_max_target]
+    unmaxed_high = [e for e in unmaxed_all if e.skill_target > priority_max_target]
+
+    missing_all = [e for e in unmaxed_all if e.missing_in_box]
+    missing_priority = [e for e in missing_all if e.skill_target <= priority_max_target]
+    missing_high = [e for e in missing_all if e.skill_target > priority_max_target]
+
+    lines: list[str] = [
+        "=" * 60,
+        "深渊奇波图鉴 · 未刷满且仓库缺失清单",
+        "=" * 60,
+        f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"数据来源：{source}",
+        f"状态文件：{store.path}",
+        "说明：仅统计图鉴已解锁、技能次数未满且仓库未找到的奇波（未解锁黑剪影可在图鉴内直接查看）。",
+        "",
+        "【汇总统计】",
+        f"- 图鉴已记录总数：{len(store.entries)} 只",
+        f"- 未刷满总数：{len(unmaxed_all)} 只（≤{priority_max_target} 档：{len(unmaxed_priority)} 只 / 50 档等高目标：{len(unmaxed_high)} 只）",
+        f"- 仓库缺失总数：{len(missing_all)} 只（优先 ≤{priority_max_target} 档：{len(missing_priority)} 只 / 可选高档：{len(missing_high)} 只）",
+    ]
+    if audited_elements:
+        lines.append(f"- 本次盘点属性：{', '.join(audited_elements)}")
+    elif elements:
+        lines.append(f"- 统计范围属性：{', '.join(normalize_element(e) for e in elements)}")
+
+    def append_section(title: str, items: list[KiboEntry]) -> None:
+        lines.extend(["", "-" * 60, title, "-" * 60])
+        if not items:
+            lines.append("（无）")
+            return
+        for el, group in _group_entries_by_element(items, element_order=elements):
+            lines.append(f"[{el}]（{len(group)} 只）")
+            for entry in group:
+                prog = _format_progress_tag(entry)
+                nm = near_map.get(entry.no)
+                nm_note = f"  [疑似OCR近似: {nm[0]} ({nm[1]:.2f})]" if nm else ""
+                lines.append(f"  - {entry.no} {entry.name}  (进度: {prog}){nm_note}")
+
+    append_section(
+        f"一、优先补抓（图鉴目标 ≤ {priority_max_target} 次，含未识别目标）—— 共 {len(missing_priority)} 只",
+        missing_priority,
+    )
+    append_section(
+        f"二、可选补抓（50 档 / 图鉴目标 > {priority_max_target} 次）—— 共 {len(missing_high)} 只",
+        missing_high,
+    )
+
+    missing_near = [
+        (entry, near_map[entry.no])
+        for entry in missing_all
+        if entry.no in near_map
+    ]
+    lines.extend([
+        "",
+        "-" * 60,
+        f"三、疑似 OCR 近似未命中（建议仓库内人工复核）—— 共 {len(missing_near)} 只",
+        "-" * 60,
+    ])
+    if not missing_near:
+        lines.append("（无）")
+    else:
+        for entry, (ocr_text, score) in missing_near:
+            el = normalize_element(entry.element) or "未知属性"
+            lines.append(f"  - [{el}] {entry.no} {entry.name} ≈ 仓库识别「{ocr_text}」(相似度 {score:.2f})")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def export_missing_report(
+    store: KiboFarmStore,
+    *,
+    path: Path | str | None = None,
+    elements: list[str] | None = None,
+    audited_elements: list[str] | None = None,
+    near_misses: dict[str, tuple[str, float]] | None = None,
+    source: str = "盘点仓库缺失奇波",
+    priority_max_target: int = 25,
+    ignore_farmed: bool = False,
+) -> Path:
+    """将缺失奇波报告原子写入 UTF-8 文本文件并返回路径。"""
+    out_path = Path(path) if path is not None else get_missing_report_path(store.path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    content = format_missing_report(
+        store,
+        elements=elements,
+        audited_elements=audited_elements,
+        near_misses=near_misses,
+        source=source,
+        priority_max_target=priority_max_target,
+        ignore_farmed=ignore_farmed,
+    )
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(out_path)
+    return out_path
+
+
+def format_missing_log_lines(
+    store: KiboFarmStore,
+    *,
+    elements: list[str] | None = None,
+    near_misses: dict[str, tuple[str, float]] | None = None,
+    priority_max_target: int = 25,
+    ignore_farmed: bool = False,
+) -> list[str]:
+    """生成适合 ok-ap 日志窗口直接查看的紧凑缺失汇总行列表。"""
+    near_map = near_misses or {}
+    missing_all = store.get_missing_in_box(
+        elements=elements,
+        max_target=None,
+        ignore_farmed=ignore_farmed,
+    )
+    missing_priority = [e for e in missing_all if e.skill_target <= priority_max_target]
+    missing_high = [e for e in missing_all if e.skill_target > priority_max_target]
+
+    lines: list[str] = [
+        f"=== 未刷满且仓库缺失汇总：共 {len(missing_all)} 只（优先 ≤{priority_max_target} 档：{len(missing_priority)} 只 / 可选高档：{len(missing_high)} 只） ==="
+    ]
+    if not missing_all:
+        lines.append("当前未发现仓库缺失的未刷满奇波。")
+        return lines
+
+    def append_compact(label: str, items: list[KiboEntry]) -> None:
+        if not items:
+            return
+        lines.append(f"[{label}]（{len(items)} 只）：")
+        for el, group in _group_entries_by_element(items, element_order=elements):
+            joined = ", ".join(f"{e.no} {e.name}({_format_progress_tag(e)})" for e in group)
+            lines.append(f"  {el}({len(group)}): {joined}")
+
+    append_compact(f"优先 ≤{priority_max_target} 档", missing_priority)
+    append_compact(f"可选 >{priority_max_target} 档", missing_high)
+
+    missing_near = [
+        f"{e.no} {e.name}≈{near_map[e.no][0]}({near_map[e.no][1]:.2f})"
+        for e in missing_all
+        if e.no in near_map
+    ]
+    if missing_near:
+        lines.append(f"[疑似OCR近似需复核]: {', '.join(missing_near[:12])}")
+    return lines
