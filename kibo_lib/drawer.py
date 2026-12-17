@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .human import TaskWatchdog, human_click, human_sleep
+from .human import TaskWatchdog, human_click, human_scroll, human_sleep
 from .store import (
     KiboEntry,
     element_matches_text,
@@ -205,7 +205,7 @@ class AbyssDrawerMixin:
         else:
             human_click(self, 0.596, 0.815, jitter_rel=0.008, after_sleep=0.25)
 
-        self.scroll_relative(0.50, 0.52, 25)
+        human_scroll(self, 0.50, 0.52, 25)
         human_sleep(self, 0.20)
 
         target_box = None
@@ -222,7 +222,7 @@ class AbyssDrawerMixin:
                         break
             if target_box is not None:
                 break
-            self.scroll_relative(0.50, 0.52, -5)
+            human_scroll(self, 0.50, 0.52, -5)
             human_sleep(self, 0.32)
 
         if target_box is None:
@@ -752,7 +752,7 @@ class AbyssDrawerMixin:
                 prev_grid = cur_grid
                 prev_label_set = cur_label_set
 
-                self.scroll_relative(0.22, 0.52, -3)
+                human_scroll(self, 0.22, 0.52, -3)
                 human_sleep(self, 0.40)
 
             if not reached_bottom:

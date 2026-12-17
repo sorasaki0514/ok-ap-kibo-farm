@@ -14,6 +14,7 @@ try:
         WatchdogTimeoutError,
         beep_notify,
         human_click,
+        human_scroll,
         human_sleep,
         rand_down_time,
     )
@@ -36,6 +37,7 @@ except ImportError:
         WatchdogTimeoutError,
         beep_notify,
         human_click,
+        human_scroll,
         human_sleep,
         rand_down_time,
     )
@@ -276,18 +278,33 @@ class AbyssKiboFarmTask(AbyssDrawerMixin, BaseGameTask):
     # ── 切人 + 施放奇波技能 ──────────────────────────────
     def _switch_to_slot(self, slot_idx: int, timeout: float = 4.0) -> bool:
         last_press = -1.0
+        low_count_frames = 0
+        low_count_since: float | None = None
         for frame in self.loop(time_out=timeout, raise_if_time_out=False):
             visible, current, count = self._combat_hud_ready(frame)
             if not visible:
+                low_count_frames = 0
+                low_count_since = None
                 self.sleep(0.08)
                 continue
+            now = self.active_time()
             if slot_idx >= count:
-                self.log_info(f"当前队伍仅 {count} 人，跳过槽位 {slot_idx + 1}")
-                return False
+                # 战斗/奇波技能特效短暂遮挡右侧头像徽标时，team_state 可能单帧少识别人数；
+                # 连续多帧且持续 >= 0.45s 仍不足时才判定为真实缺人，避免误跳过槽位 3。
+                low_count_frames += 1
+                if low_count_since is None:
+                    low_count_since = now
+                if low_count_frames >= 6 and (now - low_count_since) >= 0.45:
+                    self.log_info(f"当前队伍持续仅 {count} 人，跳过槽位 {slot_idx + 1}")
+                    return False
+                self.sleep(0.06)
+                continue
+
+            low_count_frames = 0
+            low_count_since = None
             if current == slot_idx:
                 return True
 
-            now = self.active_time()
             if last_press < 0 or now - last_press >= self._jitter(0.22, 0.03):
                 self.send_key(str(slot_idx + 1), down_time=rand_down_time(0.055, 0.015))
                 last_press = now
@@ -308,24 +325,52 @@ class AbyssKiboFarmTask(AbyssDrawerMixin, BaseGameTask):
         first_press_at = -1.0
         last_press = -1.0
         unready_frames = 0
+        low_count_frames = 0
+        low_count_since: float | None = None
+        mismatch_frames = 0
         wait_ready_start = self.active_time()
 
         while self.active_time() < deadline:
             frame = self.next_frame()
             visible, current, count = self._combat_hud_ready(frame)
             if not visible:
+                low_count_frames = 0
+                low_count_since = None
+                mismatch_frames = 0
                 self.sleep(0.06)
                 continue
+            now = self.active_time()
             if slot_idx >= count:
-                return False
+                low_count_frames += 1
+                if low_count_since is None:
+                    low_count_since = now
+                if low_count_frames >= 6 and (now - low_count_since) >= 0.45:
+                    self.log_info(
+                        f"[警告] 槽位 {slot_idx + 1} 施放期间持续检测到队伍仅 {count} 人，中止该槽位（pressed={pressed}）"
+                    )
+                    return pressed
+                self.sleep(0.06)
+                continue
+
+            low_count_frames = 0
+            low_count_since = None
             if current != slot_idx:
-                if not self._switch_to_slot(slot_idx, timeout=1.5):
-                    return False
+                mismatch_frames += 1
+                if mismatch_frames < 2:
+                    self.sleep(0.05)
+                    continue
+                mismatch_frames = 0
+                rem = max(0.6, min(1.8, deadline - now))
+                if not self._switch_to_slot(slot_idx, timeout=rem):
+                    self.log_info(
+                        f"[警告] 槽位 {slot_idx + 1} 施放期间切人丢失且补切超时（pressed={pressed}）"
+                    )
+                    return pressed
                 human_sleep(self, 0.08)
                 continue
 
+            mismatch_frames = 0
             ready = skill_ready(frame, "q")
-            now = self.active_time()
 
             if not pressed:
                 if ready:
@@ -822,7 +867,7 @@ class AbyssKiboFarmTask(AbyssDrawerMixin, BaseGameTask):
                 prev_label_set = cur_label_set
 
                 # 小步幅重叠滚动(-3格 ≈ 1.5行)，保证每行奇波至少完整出现 2~3 屏，大幅降低边缘裁切与 OCR 漏读
-                self.scroll_relative(0.22, 0.52, -3)
+                human_scroll(self, 0.22, 0.52, -3)
                 human_sleep(self, 0.42)
 
             if not reached_bottom:

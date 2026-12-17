@@ -1,5 +1,5 @@
 from .drawer import AbyssDrawerMixin, ElementAuditResult
-from .human import WatchdogTimeoutError, human_click, human_sleep, rand_down_time, TaskWatchdog
+from .human import WatchdogTimeoutError, human_click, human_scroll, human_sleep, rand_down_time, TaskWatchdog
 from .store import (
     ALL_ELEMENTS,
     ELEMENT_OCR_VARIANTS,
@@ -37,6 +37,7 @@ __all__ = [
     "get_missing_report_path",
     "get_state_file_path",
     "human_click",
+    "human_scroll",
     "human_sleep",
     "is_better_matched_by_other_entry",
     "match_name_in_box",

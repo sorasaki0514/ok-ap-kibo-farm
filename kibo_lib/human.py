@@ -52,6 +52,65 @@ def human_sleep(task, base: float, ratio: float = 0.16, min_sec: float = 0.03) -
     task.sleep(max(min_sec, base + random.uniform(-spread, spread)))
 
 
+def _is_input_focus_error(exc: BaseException) -> bool:
+    """判断是否为新版 ok-ap 抛出的 InputFocusError（失焦/鼠标被遮挡或移位）。"""
+    return exc.__class__.__name__ == "InputFocusError"
+
+
+def _try_refocus_game(task) -> None:
+    """在捕获 InputFocusError 后主动把游戏窗口重新置前，便于下一轮重试。"""
+    try:
+        hwnd_getter = getattr(task, "get_game_hwnd", None)
+        hwnd = hwnd_getter() if callable(hwnd_getter) else None
+        if not hwnd:
+            return
+        from src.interaction.mouse import ensure_foreground
+
+        ensure_foreground(hwnd, activate=True)
+    except Exception:
+        pass
+
+
+def _retry_on_focus_error(task, action_label: str, fn, *, max_retries: int = 5):
+    """包装可能触发 InputFocusError 的鼠标/滚轮输入，偶发失焦时自动置前并退避重试。"""
+    for attempt in range(1, max(1, int(max_retries)) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_input_focus_error(exc) or attempt >= max_retries:
+                raise
+            log_fn = getattr(task, "log_info", None)
+            if callable(log_fn):
+                log_fn(
+                    f"[焦点重试 {attempt}/{max_retries - 1}] {action_label}被拦截（{exc}），重新置前游戏窗口后重试..."
+                )
+            task.sleep(min(1.5, 0.45 * attempt))
+            _try_refocus_game(task)
+
+
+def human_scroll(
+    task,
+    x: float,
+    y: float,
+    count: int,
+    *,
+    jitter_rel: float = 0.004,
+    after_sleep: float = 0.0,
+    max_retries: int = 5,
+) -> None:
+    """带 InputFocusError 自动置前重试与微小坐标抖动的滚轮封装。"""
+    rx = min(0.99, max(0.01, float(x) + random.uniform(-jitter_rel, jitter_rel)))
+    ry = min(0.99, max(0.01, float(y) + random.uniform(-jitter_rel, jitter_rel)))
+    _retry_on_focus_error(
+        task,
+        f"滚轮({rx:.2f},{ry:.2f},{count})",
+        lambda: task.scroll_relative(rx, ry, count, after_sleep=0),
+        max_retries=max_retries,
+    )
+    if after_sleep > 0:
+        human_sleep(task, after_sleep)
+
+
 def human_click(
     task,
     target,
@@ -60,8 +119,9 @@ def human_click(
     jitter_rel: float = 0.004,
     down_time: float | None = None,
     after_sleep: float = 0.0,
+    max_retries: int = 4,
 ) -> bool:
-    """拟人化点击：在按钮 Box 内或相对坐标安全半径内加入随机微小偏移与随机按压时长。"""
+    """拟人化点击：在按钮 Box 内或相对坐标安全半径内加入随机微小偏移与随机按压时长，并自动重试偶发 InputFocusError。"""
     dt = rand_down_time(0.06 if down_time is None else down_time, 0.018)
     sleep_after = max(0.0, after_sleep + random.uniform(-min(0.05, after_sleep * 0.15), min(0.08, after_sleep * 0.2))) if after_sleep > 0 else 0.0
 
@@ -69,7 +129,12 @@ def human_click(
     if y is not None and isinstance(target, (int, float)):
         rx = min(0.99, max(0.01, float(target) + random.uniform(-jitter_rel, jitter_rel)))
         ry = min(0.99, max(0.01, float(y) + random.uniform(-jitter_rel, jitter_rel)))
-        return task.click(rx, ry, down_time=dt, after_sleep=sleep_after)
+        return _retry_on_focus_error(
+            task,
+            f"点击({rx:.2f},{ry:.2f})",
+            lambda: task.click(rx, ry, down_time=dt, after_sleep=sleep_after),
+            max_retries=max_retries,
+        )
 
     # Box 对象：在 Box 中心 ±22% 安全范围内随机落点（上限 ±10px）
     if hasattr(target, "x") and hasattr(target, "y") and hasattr(target, "width") and hasattr(target, "height"):
@@ -81,9 +146,19 @@ def human_click(
         cy = (target.y + target.height * 0.5 + random.uniform(-dy, dy)) / h
         cx = min(0.99, max(0.01, cx))
         cy = min(0.99, max(0.01, cy))
-        return task.click(cx, cy, down_time=dt, after_sleep=sleep_after)
+        return _retry_on_focus_error(
+            task,
+            f"点击({cx:.2f},{cy:.2f})",
+            lambda: task.click(cx, cy, down_time=dt, after_sleep=sleep_after),
+            max_retries=max_retries,
+        )
 
-    return task.click(target, down_time=dt, after_sleep=sleep_after)
+    return _retry_on_focus_error(
+        task,
+        "点击目标",
+        lambda: task.click(target, down_time=dt, after_sleep=sleep_after),
+        max_retries=max_retries,
+    )
 
 
 def beep_notify(enabled: bool = True, *, alert: bool = False) -> None:
